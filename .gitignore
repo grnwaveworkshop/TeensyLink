@@ -1,0 +1,11 @@
+# PlatformIO and ESP-IDF build output
+.pio/
+managed_components/
+# Generated from sdkconfig.defaults on the first build of each env
+sdkconfig.devkitc
+sdkconfig.xiao
+# The host test's binary
+tools/build/
+__pycache__/
+# Your own hostname, access point and pin (src/LinkConfig.h)
+src/LinkLocal.h

@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.3"
+  espressif/usb_host_cdc_acm: "^2.4.1"  # open by device address (cdc_acm_host_open_config_t)
+  espressif/mdns: "^1.4.0"

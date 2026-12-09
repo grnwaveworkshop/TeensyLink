@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TeensyLink</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --dim: #888; --ok: #2a8a4a; --bad: #c0392b; }
+  body { font: 14px/1.45 system-ui, sans-serif; max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 20px 0 6px; }
+  section { border-top: 1px solid var(--line); padding-top: 4px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
+  th { font-weight: 600; color: var(--dim); width: 9em; }
+  .dim { color: var(--dim); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  button, input[type=submit] { font: inherit; padding: 4px 10px; margin: 2px 4px 2px 0; }
+  input[type=text], input[type=password] { font: inherit; width: 14em; }
+  progress { width: 100%; height: 14px; }
+  pre { font: 12px/1.35 ui-monospace, monospace; max-height: 260px; overflow: auto; padding: 8px;
+        border: 1px solid var(--line); white-space: pre-wrap; }
+  label { margin-right: 12px; }
+</style>
+</head>
+<body>
+<h1>TeensyLink</h1>
+<div class="dim" id="sub">connecting…</div>
+
+<section>
+<h2>Teensy</h2>
+<table>
+  <tr><th>USB</th><td id="teensy"></td></tr>
+  <tr><th>Serial over TCP</th><td id="bridge"></td></tr>
+  <tr><th>Slots</th><td id="slots"></td></tr>
+</table>
+</section>
+
+<section>
+<h2>Flash</h2>
+<p><input type="file" id="hex" accept=".hex"></p>
+<p>
+  <label><input type="checkbox" id="force"> force (the Teensy does not answer, or its loop runs)</label><br>
+  <label>check after boot
+    <select id="check">
+      <option value="auto">auto: &lt;KP&gt; if it answered before</option>
+      <option value="serial">USB serial only (any sketch)</option>
+      <option value="kp">&lt;KP&gt; reply</option>
+    </select></label>
+</p>
+<p>
+  <button onclick="uploadAndFlash()">Upload and flash</button>
+  <button onclick="job('rollback')">Roll back</button>
+  <button onclick="job('restart')">Restart Teensy</button>
+  <button onclick="job('bootloader')">Bootloader</button>
+</p>
+<progress id="prog" value="0" max="1"></progress>
+<div id="upd"></div>
+</section>
+
+<section>
+<h2>SD card</h2>
+<p class="dim">Opening it puts the Teensy in MTP file mode (<code>&lt;KM1&gt;</code>): its sketch leaves the card
+  alone until you close it, and may refuse while busy. A download holds this page's updates until it ends.</p>
+<p><span id="sdstate"></span>
+  <button onclick="sdOpen()">Open and list</button>
+  <button onclick="sdClose()">Close</button></p>
+<p>Upload <input type="file" id="sdfile"> to <input type="text" id="sddir" value="/" size="12">
+  <button onclick="sdPut()">Upload</button> <span id="sdput"></span></p>
+<p class="dim">A file of the same name is replaced. Writing needs the first file mode since the Teensy
+  booted: if the card was opened before, close it and restart the Teensy first.</p>
+<div id="sdlist" style="max-height: 320px; overflow: auto"></div>
+</section>
+
+<section>
+<h2>Wi-Fi</h2>
+<div id="wifi"></div>
+<form method="post" action="/api/wifi" onsubmit="return wifiSave(event)">
+  <p><input type="text" name="ssid" placeholder="network (SSID)">
+     <input type="password" name="pass" placeholder="password">
+     <input type="text" name="host" placeholder="hostname">
+     <input type="submit" value="Save and restart"></p>
+</form>
+</section>
+
+<section>
+<h2>This module</h2>
+<p><input type="file" id="bin" accept=".bin"> <button onclick="ota()">Update the ESP32</button>
+   <button onclick="post('/api/restart')">Restart the ESP32</button></p>
+<pre id="log"></pre>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function post(url, body) {
+  const r = await fetch(url, {method: 'POST', body});
+  const j = await r.json().catch(() => ({ok: false, message: 'HTTP ' + r.status}));
+  if (!j.ok) alert(j.message || 'failed');
+  return j;
+}
+
+function opts() {
+  return 'force=' + ($('force').checked ? 1 : 0) + '&check=' + $('check').value;
+}
+
+async function uploadAndFlash() {
+  const f = $('hex').files[0];
+  if (!f) { alert('choose a .hex file'); return; }
+  $('upd').textContent = 'uploading ' + f.name + '…';
+  const up = await post('/api/teensy/upload?name=' + encodeURIComponent(f.name), f);
+  if (!up.ok) { $('upd').textContent = up.message; return; }
+  await post('/api/teensy/flash?slot=' + up.slot + '&' + opts());
+}
+
+function job(kind) { post('/api/teensy/' + kind + '?' + opts()); }
+
+async function ota() {
+  const f = $('bin').files[0];
+  if (!f) { alert('choose the ESP32 firmware.bin'); return; }
+  await post('/api/ota', f);
+}
+
+async function wifiSave(e) {
+  e.preventDefault();
+  await post('/api/wifi', new URLSearchParams(new FormData(e.target)));
+  return false;
+}
+
+const size = n => n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? Math.round(n / 1e3) + ' KB' : n + ' B';
+
+async function sdOpen() {
+  $('sdlist').textContent = 'opening (the Teensy enters MTP file mode)…';
+  const o = await post('/api/teensy/sd/open');
+  if (!o.ok) { $('sdlist').textContent = o.message; return; }
+  $('sdlist').textContent = 'listing…';
+  const r = await (await fetch('/api/teensy/sd/list')).json();
+  if (!r.ok) { $('sdlist').textContent = r.message || 'listing failed'; return; }
+  const rows = r.entries.filter(e => !e.dir).sort((a, b) => b.name.localeCompare(a.name)).map(e =>
+    '<tr><td><a href="/api/teensy/sd/file?h=' + e.h + '" download="' + esc(e.name) + '">' + esc(e.name) +
+    '</a></td><td>' + size(e.size) + '</td></tr>');
+  $('sdlist').innerHTML = '<table>' + rows.join('') + '</table>';
+}
+
+function stamp(d) {
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + 'T' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
+async function sdPut() {
+  const f = $('sdfile').files[0];
+  if (!f) { $('sdput').textContent = 'pick a file first'; return; }
+  $('sdput').textContent = 'opening the card…';
+  const o = await post('/api/teensy/sd/open');
+  if (!o.ok) { $('sdput').textContent = o.message; return; }
+  $('sdput').textContent = 'uploading…';
+  const q = new URLSearchParams({dir: $('sddir').value, name: f.name, modified: stamp(new Date(f.lastModified))});
+  const r = await post('/api/teensy/sd/put?' + q, f);
+  $('sdput').textContent = r.ok ? 'written: ' + r.dir + '/' + r.name + ', ' + size(r.size) + ', sha256 ' + r.sha256.slice(0, 12) + '…' +
+    ' (read back and compared)' : r.message;
+}
+
+async function sdClose() {
+  await post('/api/teensy/sd/close');
+  $('sdlist').textContent = '';
+}
+
+function slotRow(s) {
+  if (s.state === 'empty') return '<span class="dim">' + s.slot + ': empty</span>';
+  return s.slot + ': ' + esc(s.name) + ' <span class="dim">' + s.state + ', ' + s.size + ' bytes, ' + s.blocks +
+    ' blocks, crc ' + s.crc + (s.fwVersion ? ', &lt;KP&gt; ' + s.fwVersion : '') + '</span>' +
+    (s.current ? ' <b>running</b>' : '');
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    $('sub').textContent = 'v' + s.link.version + ' · up ' + s.link.uptimeS + ' s · ' + s.wifi.hostname + '.local';
+    $('teensy').textContent = s.teensy.state + (s.teensy.pid !== '0000' ? ' (PID ' + s.teensy.pid + ')' : '');
+    $('bridge').textContent = 'port ' + s.bridge.port + ' · ' + (s.bridge.client || 'no client') + ' · in ' +
+      s.bridge.toTeensy + ' B, out ' + s.bridge.fromTeensy + ' B, dropped ' + s.bridge.dropped + ' B';
+    $('slots').innerHTML = s.slots.map(slotRow).join('<br>');
+    if (s.sd) $('sdstate').textContent = !s.sd.mtp ? 'no MTP interface' : s.sd.open ? 'open (MTP file mode)' : 'closed';
+    const u = s.updater;
+    $('prog').max = u.blocksTotal || 1;
+    $('prog').value = u.blocksDone;
+    $('upd').innerHTML = (u.busy ? '<b>' + u.job + ' · ' + u.phase + '</b> ' :
+      '<span class="' + (u.ok ? 'ok' : 'bad') + '">' + (u.message ? 'last ' + u.job + ':' : '') + '</span> ') +
+      esc(u.message) + (u.elapsedMs ? ' <span class="dim">' + (u.elapsedMs / 1000).toFixed(1) + ' s</span>' : '');
+    $('wifi').textContent = (s.wifi.connected ? 'on ' + s.wifi.ssid + ' as ' + s.wifi.ip + ' (' + s.wifi.rssi + ' dBm)'
+      : (s.wifi.ssid ? 'not on ' + s.wifi.ssid : 'no network saved')) + (s.wifi.ap ? ' · access point on' : '');
+  } catch (e) {
+    $('sub').textContent = 'no answer';
+  }
+}
+
+async function pollLog() {
+  try {
+    const box = $('log');
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
+    box.textContent = await (await fetch('/api/log')).text();
+    if (atEnd) box.scrollTop = box.scrollHeight;
+  } catch (e) {}
+}
+
+poll(); pollLog();
+setInterval(poll, 1000);
+setInterval(pollLog, 3000);
+</script>
+</body>
+</html>

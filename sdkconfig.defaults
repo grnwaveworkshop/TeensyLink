@@ -1,0 +1,41 @@
+# TeensyLink build settings (PlatformIO generates sdkconfig.<env> from these)
+
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# The S3's own USB pins become the host port, so the console stays on UART0 (the CH343 port)
+# and the USB-Serial-JTAG gets no copy of it (the host takes its PHY)
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# The ESP32's own OTA: a new app that fails to start reverts to the old one
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Enumeration reads the whole configuration descriptor through this buffer
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=1024
+
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=256
+CONFIG_LWIP_MAX_SOCKETS=12
+
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Throughput for log downloads (defaults: TCP 5760 / 5760 / 6, TX BA window 6, 32 TX buffers). A
+# download must keep up with USB (1.06 MB/s), and a larger receive window also speeds uploads.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65534
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_IRAM_OPTIMIZATION=y
+CONFIG_ESP_WIFI_TX_BA_WIN=32
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
+
+# PSRAM (octal on the N16R8 and the XIAO's S3R8): only for buffers that ask for it (the download
+# buffer); a board without it starts anyway and downloads through a small internal buffer
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
