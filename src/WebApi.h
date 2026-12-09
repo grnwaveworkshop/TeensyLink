@@ -18,7 +18,9 @@
 //   POST /api/teensy/sd/close              leave MTP file mode (<KM0>): the firmware has its card back
 //   GET  /api/teensy/query?cmd=<..>&reply=<..,[&timeout=ms][&resend=ms]   one <K...> question;
 //                                          the reply frame, taken off the serial as it passes
-//   POST /api/wifi                         form: ssid, pass, host; saved, then the ESP32 restarts
+//   POST /api/wifi                         form: ssid, pass, host; adds a network (up to 5) or a
+//                                          hostname; restarts only if on no network or a new hostname
+//   POST /api/wifi/forget                  form: ssid; forgets a saved network
 //   POST /api/ota                          body: the ESP32's own firmware.bin; then it restarts
 //   POST /api/restart                      restart the ESP32
 //

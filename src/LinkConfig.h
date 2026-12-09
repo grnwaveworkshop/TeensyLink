@@ -18,7 +18,7 @@
 #endif
 #endif
 
-#define LINK_VERSION "0.4.0"
+#define LINK_VERSION "0.5.0"
 
 // GPIO wired to the Teensy's PROGRAM pad, driven open-drain: released (high-impedance) except
 // for a short pulse. GPIO4 has no pull at reset on the S3 and is D3 on the XIAO. -1 = not wired.

@@ -21,7 +21,7 @@ is busy, checked after boot) and the SD card.
 There is a web page for people, an HTTP API, and a PC tool (`tools/link.py`, Python standard
 library only).
 
-**Status (v0.4.0; history in [CHANGELOG.md](CHANGELOG.md)).** Run on an ESP32-S3-DevKitC clone
+**Status (v0.5.0; history in [CHANGELOG.md](CHANGELOG.md)).** Run on an ESP32-S3-DevKitC clone
 with a Teensy 4.1 in a robot controller:
 - The 134-baud request brings up the bootloader in 0.5 s. A 334 KB image went in 11 s over Wi-Fi:
   5.9 s to upload and store, then 4.6 s to write 323 blocks, boot and answer `<KP>`.
@@ -147,22 +147,33 @@ second name for 2.4 GHz.
    board.
 2. Type `scan` to list the 2.4 GHz networks the module hears.
 3. Type `wifi <name>`, then the password (echoed as `*`, never logged). Press Enter at the
-   hostname prompt to keep the default.
-4. The module saves the network, restarts and logs `wifi: joined <name> as <ip> (<hostname>.local)`.
+   hostname prompt to keep the current hostname; whatever you type there becomes the new one.
+4. The module saves the network. With no network joined yet it restarts and logs
+   `wifi: joined <name> as <ip> (<hostname>.local)`.
 
-Other console commands: `status`, `restart`, `help`.
+Other console commands: `networks` (the saved ones), `forget <name>`, `status`, `restart`, `help`.
+
+**Several networks.** Up to 5 are kept, say the office and home. At start-up the module scans and
+joins the strongest saved network it hears, trying the others in turn if that fails; a hidden
+network, which a scan doesn't name, is tried too. Of a network with several access points (an
+office), it joins the strongest one. Adding a network keeps the others, and while
+the module is on one it stays there: the new one is used the next time it looks (a restart, or a
+network gone for 15 s). Saving the same name again changes its password.
 
 **Through the access point.** With no network saved, the module starts its access point
-(`TeensyLink` unless you set another) with its page at http://192.168.4.1/. Save your network
-there, or run `py tools/link.py --host 192.168.4.1 wifi --ssid … --password …`. A phone may send
+(`TeensyLink` unless you set another) with its page at http://192.168.4.1/. Save your networks
+there, or run `py tools/link.py --host 192.168.4.1 wifi --ssid … --password …` once for each;
+`wifi --list` and `wifi --forget <name>` manage them. A phone may send
 the page's request over mobile data, because the access point has no internet; the page then times
 out. Turn mobile data off first.
 
-**What is kept.** The network stays in the ESP32's NVS through power cycles, `pio run -t upload`
-and over-the-air updates; only `pio run -t erase` clears it.
+**What is kept.** The networks stay in the ESP32's NVS through power cycles, `pio run -t upload`
+and over-the-air updates; only `pio run -t erase` clears them.
 
-**When it fails.** If the saved network is not found within 15 s, the access point comes up beside
-it and the module retries the network every 30 s. The log gives the reason once:
+**When it fails.** If no saved network is joined within 15 s (15 s more once a network has
+accepted the module and its DHCP server is slow to give an address), the access point comes up
+beside the client and the module tries again every 30 s, with a new scan each round. A network it was on
+that is gone for 15 s starts the same search. The log gives the reason once:
 - 201: the network is not found (5 GHz, or the name is wrong);
 - 15, 202 or 204: the password is wrong.
 
@@ -394,8 +405,8 @@ count must match `py tools/link.py info` on the same file.
 | `src/TeensyProbe.c` | `<K…>` questions over the serial: `<KT>`, `<KP>`, `<KM>`, and `/api/teensy/query` |
 | `src/MtpHost.c` | The SD card over the Teensy's MTP interface: open, list, read, write, delete |
 | `src/Bridge.c` | TCP port 2323 |
-| `src/WifiLink.c` | Wi-Fi client, the access-point fallback, mDNS, the scan |
-| `src/Console.c` | The setup console on the ESP32's UART: `wifi`, `scan`, `status`, `restart` |
+| `src/WifiLink.c` | Wi-Fi client of up to 5 saved networks (the strongest heard), the access-point fallback, mDNS, the scan |
+| `src/Console.c` | The setup console on the ESP32's UART: `wifi`, `networks`, `forget`, `scan`, `status`, `restart` |
 | `src/WebApi.c`, `src/index.html` | The HTTP API and the page |
 | `src/LinkLog.c` | The log kept for `/api/log` |
 | `tools/link.py` | The PC side |

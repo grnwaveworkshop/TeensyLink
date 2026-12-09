@@ -184,6 +184,13 @@ static esp_err_t StatusHandler(httpd_req_t* req)
     Add(",\"connected\":%s,\"ip\":\"%s\",\"rssi\":%d,\"ap\":%s,", w.staConnected ? "true" : "false", w.staIp,
         w.rssi, w.apOn ? "true" : "false");
     AddStr("hostname", w.hostname);
+    Add(",\"saved\":[");
+    for (int i = 0; i < w.savedCount; i++) {
+        Add("%s\"", i ? "," : "");
+        JsonEscape(sJson, sizeof(sJson), w.saved[i]);
+        Add("\"");
+    }
+    Add("],\"maxSaved\":%d", kWifiMaxNetworks);
     Add("},");
 
     Add("\"teensy\":{\"state\":\"%s\",\"pid\":\"%04x\"},", Usb_StateText(t),
@@ -690,30 +697,63 @@ static esp_err_t SdFileHandler(httpd_req_t* req)
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
-static esp_err_t WifiHandler(httpd_req_t* req)
+// Reads a small url-encoded POST body into form (kFormMax). False: too big, empty or cut short.
+static bool ReadForm(httpd_req_t* req, char* form)
 {
-    if (req->content_len == 0 || req->content_len >= kFormMax) return SendResult(req, false, "bad form");
-    char form[kFormMax];
+    if (req->content_len == 0 || req->content_len >= kFormMax) return false;
     size_t got = 0;
     while (got < req->content_len) {
         const int r = httpd_req_recv(req, form + got, req->content_len - got);
-        if (r <= 0) return ESP_FAIL;
+        if (r <= 0) return false;
         got += (size_t)r;
     }
     form[got] = '\0';
+    return true;
+}
+
+// Adds a network (or a new password for a saved one) and/or a hostname. The others stay saved.
+// Restarts only when it must: not joined to any network, or a new hostname.
+static esp_err_t WifiHandler(httpd_req_t* req)
+{
+    char form[kFormMax];
+    if (!ReadForm(req, form)) return SendResult(req, false, "bad form");
 
     char ssid[40] = "", pass[72] = "", host[40] = "";
     const bool hasSsid = FormField(form, "ssid", ssid, sizeof(ssid));
     FormField(form, "pass", pass, sizeof(pass));
     FormField(form, "host", host, sizeof(host));
+    const WifiStatus before = Wifi_Status();
     const esp_err_t err = Wifi_Save(hasSsid ? ssid : NULL, pass, host);
+    memset(pass, 0, sizeof(pass));
+    memset(form, 0, sizeof(form));
+    if (err == ESP_ERR_NO_MEM) {
+        return SendResult(req, false, "not saved: 5 networks are saved already; forget one first");
+    }
     if (err != ESP_OK) {
         return SendResult(req, false, "not saved: SSID up to 32 characters, password 8-64 (or none), "
                                       "hostname letters, digits and '-'");
     }
+    const bool hostChanged = host[0] && strcmp(host, before.hostname) != 0;
+    if (before.staConnected && !hostChanged) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "saved; staying on %s", before.ssid);
+        return SendResult(req, true, msg);
+    }
     SendResult(req, true, "saved; restarting");
     RestartSoon();
     return ESP_OK;
+}
+
+static esp_err_t WifiForgetHandler(httpd_req_t* req)
+{
+    char form[kFormMax];
+    if (!ReadForm(req, form)) return SendResult(req, false, "bad form");
+    char ssid[40] = "";
+    if (!FormField(form, "ssid", ssid, sizeof(ssid)) || !ssid[0]) return SendResult(req, false, "no ssid");
+    const esp_err_t err = Wifi_Forget(ssid);
+    if (err == ESP_ERR_NOT_FOUND) return SendResult(req, false, "no saved network of that name");
+    if (err != ESP_OK) return SendResult(req, false, esp_err_to_name(err));
+    return SendResult(req, true, "forgotten");
 }
 
 static esp_err_t OtaHandler(httpd_req_t* req)
@@ -787,6 +827,7 @@ esp_err_t Web_Start(void)
         {.uri = "/api/teensy/sd/hash", .method = HTTP_GET, .handler = SdHashHandler},
         {.uri = "/api/teensy/query", .method = HTTP_GET, .handler = QueryHandler},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = WifiHandler},
+        {.uri = "/api/wifi/forget", .method = HTTP_POST, .handler = WifiForgetHandler},
         {.uri = "/api/ota", .method = HTTP_POST, .handler = OtaHandler},
         {.uri = "/api/restart", .method = HTTP_POST, .handler = RestartHandler},
     };

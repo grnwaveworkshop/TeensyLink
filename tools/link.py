@@ -9,7 +9,9 @@ TCP, and reach its SD card through MTP. Python 3.8 or later, standard library on
     py tools/link.py info firmware.hex                    size, CRC, blocks (computed here)
     py tools/link.py term                                 the USB serial as a terminal (Ctrl-] quits)
     py tools/link.py rate --seconds 10                    Teensy -> PC throughput
-    py tools/link.py log | ota firmware.bin | wifi --ssid S --password P   the module itself
+    py tools/link.py log | ota firmware.bin                the module itself
+    py tools/link.py wifi --ssid S --password P            add a network (up to 5 are kept)
+    py tools/link.py wifi --list | wifi --forget S         the saved networks
     py tools/link.py ls [--dir /data]                     list the SD card
     py tools/link.py fetch [--new] ["*.csv"]              download files
     py tools/link.py put settings.ini [--dir /]           copy files onto the card
@@ -188,6 +190,8 @@ def cmd_status(link, args):
     net = f"on {w['ssid']} as {w['ip']} ({w['rssi']} dBm)" if w["connected"] else \
         (f"not on {w['ssid']}" if w["ssid"] else "no network saved")
     print(f"Wi-Fi:   {net}{', access point on' if w['ap'] else ''}")
+    if "saved" in w:
+        print(f"Saved:   {', '.join(w['saved']) or 'none'}")
     print(f"Teensy:  {t['state']}" + (f" (PID {t['pid']})" if t["pid"] != "0000" else ""))
     sd = s.get("sd", {})
     if sd:
@@ -269,7 +273,23 @@ def cmd_ota(link, args):
 
 
 def cmd_wifi(link, args):
-    form = {"ssid": args.ssid, "pass": args.password or ""}
+    if args.list:
+        w = link.status()["wifi"]
+        if "saved" not in w:
+            print("this module keeps one network (TeensyLink 0.4.0 or earlier):", w["ssid"] or "none")
+            return 0
+        for name in w["saved"]:
+            print(name + ("   <- joined" if w["connected"] and w["ssid"] == name else ""))
+        print(f"{len(w['saved'])} of {w.get('maxSaved', 5)} saved")
+        return 0
+    if args.forget:
+        r = link.post("/api/wifi/forget", urllib.parse.urlencode({"ssid": args.forget}).encode())
+        print(r.get("message"))
+        return 0 if r.get("ok") else 1
+    if not args.ssid and not args.hostname:
+        print("wifi: give --ssid (and --password), --hostname, --list or --forget", file=sys.stderr)
+        return 2
+    form = {"ssid": args.ssid or "", "pass": args.password or ""}
     if args.hostname:
         form["host"] = args.hostname
     r = link.post("/api/wifi", urllib.parse.urlencode(form).encode())
@@ -743,10 +763,12 @@ def build_parser():
     sp.add_argument("bin")
     sp.set_defaults(fn=cmd_ota)
 
-    sp = sub.add_parser("wifi", help="save a Wi-Fi network (and hostname); the module restarts")
-    sp.add_argument("--ssid", required=True)
+    sp = sub.add_parser("wifi", help="add a Wi-Fi network (the others stay saved), list or forget them")
+    sp.add_argument("--ssid", help="add this network, or change its password")
     sp.add_argument("--password")
-    sp.add_argument("--hostname")
+    sp.add_argument("--hostname", help="a new hostname (the module restarts)")
+    sp.add_argument("--list", action="store_true", help="the saved networks")
+    sp.add_argument("--forget", metavar="SSID", help="forget a saved network")
     sp.set_defaults(fn=cmd_wifi)
 
     sub.add_parser("reboot-link", help="restart the module").set_defaults(fn=cmd_restart_esp)

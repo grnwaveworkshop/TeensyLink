@@ -75,11 +75,14 @@
 <section>
 <h2>Wi-Fi</h2>
 <div id="wifi"></div>
+<p class="dim">Saved networks (up to 5): it joins the strongest one it hears when it starts or loses
+  the one it is on.</p>
+<div id="wifisaved"></div>
 <form method="post" action="/api/wifi" onsubmit="return wifiSave(event)">
   <p><input type="text" name="ssid" placeholder="network (SSID)">
      <input type="password" name="pass" placeholder="password">
-     <input type="text" name="host" placeholder="hostname">
-     <input type="submit" value="Save and restart"></p>
+     <input type="text" name="host" placeholder="hostname (blank keeps it)">
+     <input type="submit" value="Save"></p>
 </form>
 </section>
 
@@ -124,8 +127,32 @@ async function ota() {
 
 async function wifiSave(e) {
   e.preventDefault();
-  await post('/api/wifi', new URLSearchParams(new FormData(e.target)));
+  const j = await post('/api/wifi', new URLSearchParams(new FormData(e.target)));
+  if (j.ok) { e.target.reset(); alert(j.message); }
   return false;
+}
+
+async function wifiForget(name) {
+  if (!confirm('Forget ' + name + '?')) return;
+  await post('/api/wifi/forget', new URLSearchParams({ssid: name}));
+}
+
+let wifiSavedShown = null;
+function showSaved(w) {
+  const list = w.saved || [];
+  const key = JSON.stringify([list, w.connected ? w.ssid : '']);
+  if (key === wifiSavedShown) return;
+  wifiSavedShown = key;
+  const box = $('wifisaved');
+  box.textContent = list.length ? '' : 'none saved';
+  for (const name of list) {
+    const row = document.createElement('p');
+    const b = document.createElement('button');
+    b.textContent = 'Forget';
+    b.onclick = () => wifiForget(name);
+    row.append(name + (w.connected && w.ssid === name ? ' (joined) ' : ' '), b);
+    box.append(row);
+  }
 }
 
 const size = n => n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? Math.round(n / 1e3) + ' KB' : n + ' B';
@@ -189,7 +216,9 @@ async function poll() {
       '<span class="' + (u.ok ? 'ok' : 'bad') + '">' + (u.message ? 'last ' + u.job + ':' : '') + '</span> ') +
       esc(u.message) + (u.elapsedMs ? ' <span class="dim">' + (u.elapsedMs / 1000).toFixed(1) + ' s</span>' : '');
     $('wifi').textContent = (s.wifi.connected ? 'on ' + s.wifi.ssid + ' as ' + s.wifi.ip + ' (' + s.wifi.rssi + ' dBm)'
-      : (s.wifi.ssid ? 'not on ' + s.wifi.ssid : 'no network saved')) + (s.wifi.ap ? ' · access point on' : '');
+      : ((s.wifi.saved || []).length ? 'not joined (last tried ' + s.wifi.ssid + ')' : 'no network saved'))
+      + (s.wifi.ap ? ' · access point on' : '');
+    showSaved(s.wifi);
   } catch (e) {
     $('sub').textContent = 'no answer';
   }

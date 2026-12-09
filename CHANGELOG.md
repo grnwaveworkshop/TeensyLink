@@ -10,6 +10,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/):
 
 ---
 
+## [2026-12-09] - v0.5.0
+
+**Several Wi-Fi networks.** A module that travels between the office and home no longer has to be
+told the network each time. Run on a DevKitC clone: from start-up it had the office network's
+address in 8 s, and a second network was saved and a test one forgotten without a restart.
+
+### Added
+- **Up to 5 saved networks.** At start-up the module scans and joins the strongest saved network
+  it hears, trying the others in turn if that one fails (a hidden network is tried too). With
+  none joined within 15 s the access point comes up as before, and every 30 s it scans and tries
+  again. A network it was on that is gone for 15 s starts the same search.
+- **Console:** `networks` lists the saved networks, `forget <name>` removes one; `status` shows
+  them.
+- **Page:** the saved networks, each with a Forget button.
+- **API:** `/api/status` has `wifi.saved` (names only) and `wifi.maxSaved`;
+  `POST /api/wifi/forget` (`ssid`).
+- **`link.py`:** `wifi --list`, `wifi --forget NAME`; `status` prints the saved networks.
+
+### Changed
+- **Adding a network keeps the others** (console `wifi`, the page, `link.py wifi`). Saving a name
+  already saved changes its password. The module restarts only when it is on no network or the
+  hostname changes; otherwise it stays where it is, and the new network is used the next time it
+  looks.
+- The console's hostname prompt says that Enter keeps the hostname.
+- A network that has accepted the module gets 15 s more to give it an address before the access
+  point comes up, at start-up and after a lost network. The office's DHCP server took 9 s, which
+  left the 15 s limit under 1 s of margin.
+
+### Fixed
+- **A network with several access points:** the module joins the strongest one. It used to take
+  the first it found, scanning up from channel 1: at the office that was an access point at
+  -75 dBm on channel 1 rather than one at -49 dBm on channel 6, and the weak link dropped beacons
+  and an over-the-air update.
+
+### Compatibility
+- The network saved by v0.4.0 or earlier is read and kept. The first saved network is still
+  written where those versions look, so a rollback to one of them joins it.
+
+---
+
 ## [2026-12-08] - v0.4.0
 
 **The first public release.** TeensyLink no longer assumes one robot. It works with any Teensy

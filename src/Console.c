@@ -14,6 +14,7 @@
 #include "WifiLink.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#include "esp_err.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -70,11 +71,14 @@ static void PrintStatus(void)
     printf("TeensyLink %s\r\n", LINK_VERSION);
     if (w.staConnected) {
         printf("Wi-Fi: joined %s as %s (%s.local), %d dBm\r\n", w.ssid, w.staIp, w.hostname, w.rssi);
-    } else if (w.ssid[0]) {
-        printf("Wi-Fi: %s saved, not joined\r\n", w.ssid);
+    } else if (w.savedCount > 0) {
+        printf("Wi-Fi: not joined (last tried %s)\r\n", w.ssid);
     } else {
         printf("Wi-Fi: no network saved\r\n");
     }
+    printf("Saved networks (%d of %d):", w.savedCount, kWifiMaxNetworks);
+    for (int i = 0; i < w.savedCount; i++) printf("%s \"%s\"", i ? "," : "", w.saved[i]);
+    Put("\r\n");
     if (w.apOn) printf("Access point: %s, http://192.168.4.1/\r\n", LINK_AP_SSID);
     printf("Teensy: %s\r\n", Usb_StateText(Usb_State()));
     fflush(stdout);
@@ -98,7 +102,8 @@ static void SetupWifi(const char* ssidArg)
         Put("Cancelled.\r\n");
         return;
     }
-    printf("Hostname [%s]: ", Wifi_Status().hostname);
+    const WifiStatus before = Wifi_Status();
+    printf("Hostname [%s] (Enter keeps it): ", before.hostname);
     fflush(stdout);
     if (ReadLine(host, sizeof(host), false) < 0) {
         Put("Cancelled.\r\n");
@@ -107,14 +112,67 @@ static void SetupWifi(const char* ssidArg)
 
     const esp_err_t err = Wifi_Save(ssid, pass, host);
     memset(pass, 0, sizeof(pass));
+    if (err == ESP_ERR_NO_MEM) {
+        printf("Not saved: %d networks are saved already. Forget one first (networks, forget <name>).\r\n",
+               kWifiMaxNetworks);
+        fflush(stdout);
+        return;
+    }
     if (err != ESP_OK) {
         Put("Not saved: the SSID is at most 32 characters, the password 8-64 (or empty), the hostname "
             "letters, digits and '-'.\r\n");
         return;
     }
-    Put("Saved. Restarting to join it...\r\n");
+    const bool hostChanged = host[0] && strcmp(host, before.hostname) != 0;
+    if (before.staConnected && !hostChanged) {
+        printf("Saved (%d networks). Staying on %s; the module joins the strongest saved network it hears "
+               "when it starts or loses this one.\r\n", Wifi_Status().savedCount, before.ssid);
+        fflush(stdout);
+        return;
+    }
+    Put("Saved. Restarting to join...\r\n");
     vTaskDelay(pdMS_TO_TICKS(300));
     esp_restart();
+}
+
+static void Networks(void)
+{
+    const WifiStatus w = Wifi_Status();
+    if (w.savedCount == 0) {
+        Put("No network saved (wifi <name> adds one).\r\n");
+        return;
+    }
+    printf("Saved networks (%d of %d), joined strongest first:\r\n", w.savedCount, kWifiMaxNetworks);
+    for (int i = 0; i < w.savedCount; i++) {
+        const bool on = w.staConnected && strcmp(w.saved[i], w.ssid) == 0;
+        printf("  \"%s\"%s\r\n", w.saved[i], on ? "  <- joined" : "");
+    }
+    fflush(stdout);
+}
+
+static void Forget(const char* ssidArg)
+{
+    char ssid[kLineMax];
+    if (ssidArg && ssidArg[0]) {
+        strlcpy(ssid, ssidArg, sizeof(ssid));
+    } else {
+        Put("Network to forget: ");
+        if (ReadLine(ssid, sizeof(ssid), false) <= 0) {
+            Put("Cancelled.\r\n");
+            return;
+        }
+    }
+    const esp_err_t err = Wifi_Forget(ssid);
+    if (err == ESP_ERR_NOT_FOUND) {
+        printf("No saved network is called \"%s\" (networks lists them).\r\n", ssid);
+    } else if (err != ESP_OK) {
+        printf("Not forgotten: %s\r\n", esp_err_to_name(err));
+    } else {
+        const WifiStatus w = Wifi_Status();
+        printf("Forgot \"%s\" (%d saved).%s\r\n", ssid, w.savedCount,
+               (w.staConnected && strcmp(w.ssid, ssid) == 0) ? " Still joined to it until it restarts." : "");
+    }
+    fflush(stdout);
 }
 
 static void Scan(void)
@@ -142,7 +200,9 @@ static void Help(void)
 {
     Put("Commands:\r\n"
         "  scan          the 2.4 GHz networks the module can see\r\n"
-        "  wifi [ssid]   save a network to join (asks for the password), then restart\r\n"
+        "  wifi [ssid]   save a network (asks for the password); the others stay saved\r\n"
+        "  networks      the saved networks (up to 5; it joins the strongest it hears)\r\n"
+        "  forget [ssid] forget a saved network\r\n"
         "  status        Wi-Fi and the Teensy\r\n"
         "  restart       restart the module\r\n");
 }
@@ -163,6 +223,10 @@ static void ConsoleTask(void* arg)
         }
         if (strcmp(line, "wifi") == 0) {
             SetupWifi(arg);
+        } else if (strcmp(line, "networks") == 0) {
+            Networks();
+        } else if (strcmp(line, "forget") == 0) {
+            Forget(arg);
         } else if (strcmp(line, "status") == 0) {
             PrintStatus();
         } else if (strcmp(line, "scan") == 0) {
@@ -184,5 +248,5 @@ void Console_Start(void)
 {
     if (uart_driver_install(kUart, 256, 0, 0, NULL, 0) != ESP_OK) return;
     uart_vfs_dev_use_driver(kUart);
-    xTaskCreate(ConsoleTask, "console", 4096, NULL, 3, NULL);
+    xTaskCreate(ConsoleTask, "console", 6144, NULL, 3, NULL);
 }
