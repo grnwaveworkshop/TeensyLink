@@ -78,6 +78,7 @@ static uint32_t sStorage;
 static bool sOpen;
 static uint32_t sGeneration;  // the USB enumeration the card was opened on
 static bool sFresh;           // the card is MTP store 0: writes are safe (see the top)
+static volatile size_t sReadPiece = kUsbMtpInMax;  // a data phase's USB transfers (MtpHost_SetReadPiece)
 
 static void Put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void Put32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
@@ -128,7 +129,7 @@ static esp_err_t Transact(uint16_t op, const uint32_t* params, int nParams, MtpD
         bool passing = (sink != NULL);
         if (passing && got > 12) passing = sink(ctx, buf + 12, got - 12);
         while (received < total) {
-            err = Usb_MtpIn(&buf, &got, kInTimeoutMs);
+            err = Usb_MtpInUpTo(&buf, &got, sReadPiece, kInTimeoutMs);
             if (err != ESP_OK) return err;
             if (got == 0) return ESP_ERR_INVALID_SIZE;  // ended short of its header's length
             if (passing) passing = sink(ctx, buf, got);
@@ -551,13 +552,20 @@ static bool ReadFn(void* ctx, const uint8_t* data, size_t len)
     return true;
 }
 
+void MtpHost_SetReadPiece(size_t bytes)
+{
+    sReadPiece = (bytes == 0 || bytes > kUsbMtpInMax) ? kUsbMtpInMax : bytes;
+}
+
 esp_err_t MtpHost_Read(uint32_t handle, MtpDataFn fn, void* ctx, uint32_t* bytes)
 {
     if (!MtpHost_IsOpen()) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(sLock, portMAX_DELAY);
     ReadCtx r = {.fn = fn, .ctx = ctx};
     uint16_t resp = 0;
+    sReadPiece = kUsbMtpInMax;
     esp_err_t err = Transact(kOpGetObject, &handle, 1, ReadFn, &r, &resp);
+    sReadPiece = kUsbMtpInMax;
     if (err == ESP_OK && resp != kRespOk) err = ESP_ERR_INVALID_RESPONSE;
     if (err == ESP_OK && r.stopped) err = ESP_ERR_INVALID_STATE;
     xSemaphoreGive(sLock);

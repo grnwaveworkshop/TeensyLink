@@ -478,11 +478,18 @@ esp_err_t Usb_MtpOut(const void* head, size_t headLen, const void* data, size_t 
 
 esp_err_t Usb_MtpIn(const uint8_t** data, size_t* got, uint32_t timeoutMs)
 {
+    return Usb_MtpInUpTo(data, got, kUsbMtpInMax, timeoutMs);
+}
+
+esp_err_t Usb_MtpInUpTo(const uint8_t** data, size_t* got, size_t maxBytes, uint32_t timeoutMs)
+{
     *got = 0;
     xSemaphoreTake(sMtpLock, portMAX_DELAY);
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (sMtpDev) {
-        const int n = (kUsbMtpInMax / sMtpMps) * sMtpMps;  // whole packets
+        if (maxBytes > kUsbMtpInMax) maxBytes = kUsbMtpInMax;
+        int n = ((int)maxBytes / sMtpMps) * sMtpMps;  // whole packets, at least one
+        if (n < sMtpMps) n = sMtpMps;
         err = RunBulk(&sMtpInPipe, sMtpEpIn, n, timeoutMs);
         if (err == ESP_OK) {
             *data = sMtpInPipe.xfer->data_buffer;

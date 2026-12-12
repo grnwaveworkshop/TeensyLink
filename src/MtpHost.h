@@ -61,6 +61,11 @@ int MtpHost_List(uint32_t parent, MtpEntryFn fn, void* ctx);
 // Reads a file, passing it to fn in pieces. *bytes gets the count passed.
 esp_err_t MtpHost_Read(uint32_t handle, MtpDataFn fn, void* ctx, uint32_t* bytes);
 
+// For MtpHost_Read's fn, to slow USB down: the size of the USB transfers asked for next (0: the
+// full kUsbMtpInMax). A small piece plus fn's own pause, kept under the Teensy's 50 ms, is a low
+// rate. Each MtpHost_Read starts at the full size.
+void MtpHost_SetReadPiece(size_t bytes);
+
 // Looks up one entry by handle.
 esp_err_t MtpHost_Info(uint32_t handle, MtpEntry* entry);
 

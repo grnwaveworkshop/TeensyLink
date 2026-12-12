@@ -558,13 +558,17 @@ def cmd_ls(link, args):
     return 0
 
 
-def download(link, entry, dest):
-    """Writes one file to dest/<name> (through a .part file). Returns bytes per second."""
+def download(link, entry, dest, verify=True):
+    """Writes one file to dest/<name> (through a .part file). With verify, the module then reads the
+    file over USB again into its own RAM, and its SHA-256 must match what arrived: a download passes
+    through the module's PSRAM, where nothing checks it (an 80 MHz clone set bits in 2 of 2 copies
+    of a 12 MB log). Returns bytes per second."""
     path = os.path.join(dest, entry["name"])
     part = path + ".part"
     total = entry["size"]
     t0 = time.time()
     got = 0
+    sha = hashlib.sha256()
     try:
         with urllib.request.urlopen(f"{link.base}/api/teensy/sd/file?h={entry['h']}", timeout=30) as r, \
                 open(part, "wb") as f:
@@ -573,11 +577,21 @@ def download(link, entry, dest):
                 if not chunk:
                     break
                 f.write(chunk)
+                sha.update(chunk)
                 got += len(chunk)
                 dt = time.time() - t0
                 pct = 100 * got / total if total else 100
                 print(f"  {entry['name']:<16} {pct:5.1f} %  {human(got):>9}  {got / 1e3 / max(dt, 1e-3):6.0f} KB/s",
                       end="\r", flush=True)
+    except urllib.error.HTTPError as e:  # refused before any data: the module says why
+        print()
+        if os.path.exists(part):
+            os.remove(part)
+        try:
+            why = json.loads(e.read()).get("message", "")
+        except (ValueError, OSError):
+            why = ""
+        raise ValueError(f"{entry['name']}: refused, HTTP {e.code}" + (f": {why}" if why else "")) from None
     except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
         # The module ends a download without its last chunk when data was lost on the way
         print()
@@ -590,14 +604,24 @@ def download(link, entry, dest):
     if got != total:
         os.remove(part)
         raise ValueError(f"{entry['name']}: {got} bytes arrived, the card says {total}")
+    if verify:
+        t1 = time.time()
+        print(f"  {entry['name']:<16} checking: the module reads it again over USB...", end="\r", flush=True)
+        r = link.get_json(f"/api/teensy/sd/hash?h={entry['h']}", timeout=60 + total / 300e3)
+        if not r.get("ok") or r.get("sha256") != sha.hexdigest():
+            print()
+            os.remove(part)
+            why = r.get("message") if not r.get("ok") else "it changed on the way (SHA-256 differs from the card's)"
+            raise ValueError(f"{entry['name']}: {why}")
+        print(f"  {entry['name']:<16} checked: SHA-256 {r['sha256'][:12]} matches the card's ({time.time() - t1:.1f} s)")
     os.replace(part, path)
     return got / max(dt, 1e-3)
 
 
-def download_retry(link, entry, dest, tries=2):
+def download_retry(link, entry, dest, tries=3, verify=True):
     for attempt in range(1, tries + 1):
         try:
-            return download(link, entry, dest)
+            return download(link, entry, dest, verify)
         except ValueError as e:
             if attempt == tries:
                 raise
@@ -646,7 +670,7 @@ def cmd_fetch(link, args):
         t0 = time.time()
         for e in want:
             try:
-                download_retry(link, e, dest)
+                download_retry(link, e, dest, verify=not args.no_verify)
                 got.append(os.path.join(dest, e["name"]))
             except ValueError as err:
                 print(err)
@@ -800,6 +824,8 @@ def build_parser():
     sp.add_argument("--new", action="store_true", help="only files missing from --dest")
     sp.add_argument("--replace", action="store_true", help="with --new: also files of another size here")
     sp.add_argument("--dest", default=dest, help=f"where to (default: {dest})")
+    sp.add_argument("--no-verify", action="store_true",
+                    help="skip the check against the module's own SHA-256 of the card file (a second USB read)")
     card_args(sp)
     sp.set_defaults(fn=cmd_fetch)
 

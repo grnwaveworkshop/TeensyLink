@@ -66,4 +66,7 @@ esp_err_t Usb_MtpOut(const void* head, size_t headLen, const void* data, size_t 
 enum { kUsbMtpInMax = 16384 };
 esp_err_t Usb_MtpIn(const uint8_t** data, size_t* got, uint32_t timeoutMs);
 
+// The same, at most maxBytes (rounded down to whole packets, at least one packet).
+esp_err_t Usb_MtpInUpTo(const uint8_t** data, size_t* got, size_t maxBytes, uint32_t timeoutMs);
+
 #endif // USB_LINK_H

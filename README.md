@@ -259,8 +259,9 @@ py tools/link.py sd-close                  # after an interrupted command: the c
 - `fetch` takes the files at the top of the card (all, unless patterns are given) into the current
   folder (`--dest` changes it). `--new` skips the files already here; a file here of another size
   is kept and listed, and `--replace` fetches it.
-- A file arrives through a `.part` file and is kept only if its size matches the card's; a short
-  download is tried once more.
+- A file arrives through a `.part` file and is kept only if its size matches the card's and its
+  SHA-256 matches the module's own, read over USB again into the module's RAM (about as long as the
+  download; `--no-verify` skips it). A short or changed download is tried up to 3 times.
 - `put` holds the file in the module's memory, writes it, reads it back and compares it by SHA-256.
 - The page has the same under "SD card".
 
@@ -335,8 +336,13 @@ type), and serves the files over HTTP. What MTP_Teensy needs, found on the bench
 - **Packets on time.** The Teensy queues only four 64-byte packets, and drops the next one if the
   host stops reading for 50 ms (`usb_mtp_send`'s timeout in the Teensy core). So a reader task takes
   a file off USB into a 4 MB buffer in PSRAM, and the web server sends from it. Past half full, the
-  reader pauses before each 16 KB read, never past the Teensy's 50 ms. If the buffer still fills,
-  the download ends short, the log says "data lost", and `link.py` tries the file once more.
+  reader pauses before each 16 KB read, never past the Teensy's 50 ms; past three quarters it also
+  reads 4 KB, and past seven eighths 512 bytes, which takes USB down to about 13 KB/s. If the buffer
+  still fills, the download ends short with the file's start unbroken, the log says "data lost",
+  and `link.py` tries the file again.
+- **PSRAM at 40 MHz.** At 80 MHz an N16R8 clone set bits in downloads passing through its PSRAM
+  (296 bytes in two copies of a 12 MB file, mostly bit 2), where neither USB's nor TCP's checks
+  see it. At 40 MHz four copies came through whole, and `link.py fetch` checks every file anyway.
 - **The file in memory first.** Going the other way, MTP_Teensy gives up on a file when a packet
   is over 100 ms late. So the module takes the whole upload into PSRAM before it starts over USB.
 - **A listing before a write.** It builds its object index on a session's first listing. A write

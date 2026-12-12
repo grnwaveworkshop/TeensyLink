@@ -10,6 +10,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/):
 
 ---
 
+## [2026-12-12] - v0.5.1
+
+**Downloads arrive whole.** On an ESP32-S3-DevKitC N16R8 clone, a 12 MB log failed three times
+with "data lost: Wi-Fi fell behind", and the two copies that did arrive were each corrupt (291 and
+5 bytes) with no error anywhere.
+
+### Why
+- **The PSRAM at 80 MHz set bits.** The bytes that differed had a bit set, nearly always bit 2,
+  sometimes bit 0, in clusters of up to 6 KB. The module's own SHA-256 of the file, read over USB
+  into internal RAM, was the same twice, and the bitwise AND of the two copies matched it. So the
+  bits were set in the download buffer, in PSRAM, which neither USB's CRC nor TCP's checksum covers.
+- **Pacing had a floor.** A pause of at most 38 ms per 16 KB read cannot take USB below about
+  300 KB/s, and Wi-Fi from that board ran at 50-200 KB/s for tens of seconds at a time.
+
+### Fixed
+- **PSRAM at 40 MHz** (`sdkconfig.defaults`). The buffer needs about 1 MB/s. Delete
+  `sdkconfig.devkitc` / `sdkconfig.xiao` (gitignored) before building, so they are made again from
+  the defaults.
+
+### Changed
+- **The download reader** (`WebApi.c`): past three quarters full it reads 4 KB at a time, past
+  seven eighths 512 bytes, each followed by the 38 ms pause. That takes USB down to about 100 and
+  13 KB/s, still inside the Teensy's 50 ms. `MtpHost_SetReadPiece` sets the size of a read's next
+  USB transfers (`Usb_MtpInUpTo`). After a loss the reader passes no more data, so what was sent is
+  the file's start, unbroken.
+
+### Unreleased tool changes, in the same commit
+- **`link.py fetch` checks every file:** after the download, the module reads it again over USB and
+  hashes it (`/api/teensy/sd/hash`), and the file is kept only if the SHA-256s match. A mismatch is
+  "it changed on the way" and tries again. The check takes about as long as the download;
+  `--no-verify` skips it. Up to 3 tries per file, not 2.
+- A refused download shows the module's reason ("refused, HTTP 400: ...") instead of "ended short
+  after 0 B (HTTPError)".
+
+### Checked
+- `pio run -e devkitc`: no warnings. Installed on the DevKitC clone by `link.py ota`.
+- At 40 MHz, 4 downloads of the 12 MB file (12-12): every byte matched the copy verified by the
+  module's hash, at 520-930 KB/s. The first one's buffer passed three quarters (3.1 MB), so the
+  4 KB reads ran. At 80 MHz with the same Wi-Fi, 2 of 2 copies were corrupt.
+- Small reads: twice a slow client let the buffer pass seven eighths (3.7 MB). The module read all
+  12,165,790 bytes off USB both times, so the Teensy dropped no packet at 512-byte reads.
+- `link.py`'s check against a mock module, in one process: a good copy is kept, one with a set bit
+  is refused and its `.part` removed, a refusal shows the module's message, and `--no-verify` keeps
+  the unchecked copy.
+- Not yet run: `link.py fetch` with the check on the module. Its two tries on 12-12 ended short
+  when Wi-Fi stalled (once with a 5 s send timeout, then 80 % ping loss). After that the module
+  dropped off the network.
+
+---
+
 ## [2026-12-09] - v0.5.0
 
 **Several Wi-Fi networks.** A module that travels between the office and home no longer has to be

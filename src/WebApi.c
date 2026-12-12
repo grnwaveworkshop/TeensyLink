@@ -569,9 +569,12 @@ static esp_err_t QueryHandler(httpd_req_t* req)
 // difference: 4 MB in PSRAM, or the largest internal block on a board without PSRAM. If sStream
 // stays full for kStreamWaitMs, data is lost: the download ends short and says so.
 //
-// USB is paced to Wi-Fi: past half full the reader pauses before its next USB read (kPauseMs, past
-// three quarters kPauseMaxMs), which brings USB down to Wi-Fi's speed while the buffer keeps room
-// for a Wi-Fi stall. A pause plus a wait for room stays under the Teensy's 50 ms.
+// USB is paced to Wi-Fi: past half full the reader pauses before its next USB read (kPauseMs),
+// which brings USB down to Wi-Fi's speed while the buffer keeps room for a Wi-Fi stall. A pause
+// plus a wait for room stays under the Teensy's 50 ms, so a pause alone cannot take a 16 KB read
+// below ~300 KB/s, and Wi-Fi has run at 50-200 KB/s for minutes. Past three quarters the reads
+// shrink too (kSlowPiece, past seven eighths kSlowestPiece, with kPauseMaxMs): ~100 and ~13 KB/s.
+// On a loss the reader stops passing data, so what was sent is the file's start, unbroken.
 enum {
     kStreamPsram = 4 * 1024 * 1024,
     kStreamInternal = 56 * 1024,
@@ -579,6 +582,8 @@ enum {
     kStreamWaitMs = 40,
     kPauseMs = 20,
     kPauseMaxMs = 38,
+    kSlowPiece = 4096,
+    kSlowestPiece = 512,
 };
 
 static StreamBufferHandle_t sStream;
@@ -616,14 +621,27 @@ static bool StreamSinkFn(void* ctx, const uint8_t* data, size_t len)
     const int64_t t0 = esp_timer_get_time();
     if (xStreamBufferSend(sStream, data, len, pdMS_TO_TICKS(kStreamWaitMs)) < len) {
         sReadLost = true;
+        sReadDiscard = true;  // the part that went in continues the file; nothing after it may
+        MtpHost_SetReadPiece(0);
         return true;
     }
     const size_t used = xStreamBufferBytesAvailable(sStream);
     if (used > sStreamPeak) sStreamPeak = used;
     if (used > sStreamCap / 2) {
-        const int waited = (int)((esp_timer_get_time() - t0) / 1000);
-        const int pause = (used > sStreamCap / 4 * 3 ? kPauseMaxMs : kPauseMs) - waited;
+        size_t piece = 0;
+        int pause = kPauseMs;
+        if (used > sStreamCap / 8 * 7) {
+            piece = kSlowestPiece;
+            pause = kPauseMaxMs;
+        } else if (used > sStreamCap / 4 * 3) {
+            piece = kSlowPiece;
+            pause = kPauseMaxMs;
+        }
+        MtpHost_SetReadPiece(piece);
+        pause -= (int)((esp_timer_get_time() - t0) / 1000);
         if (pause > 0) vTaskDelay(pdMS_TO_TICKS(pause));
+    } else {
+        MtpHost_SetReadPiece(0);
     }
     return true;
 }
