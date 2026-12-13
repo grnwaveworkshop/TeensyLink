@@ -54,9 +54,11 @@ with "data lost: Wi-Fi fell behind", and the two copies that did arrive were eac
 - `link.py`'s check against a mock module, in one process: a good copy is kept, one with a set bit
   is refused and its `.part` removed, a refusal shows the module's message, and `--no-verify` keeps
   the unchecked copy.
-- Not yet run: `link.py fetch` with the check on the module. Its two tries on 12-12 ended short
-  when Wi-Fi stalled (once with a 5 s send timeout, then 80 % ping loss). After that the module
-  dropped off the network.
+- `link.py fetch` with the check, on the module (12-12, after a power cycle): 6 files, 26.6 MB,
+  in 70.6 s including the checks, every SHA-256 matching the card's at the first try. The 25 MB
+  file came down at about 665 KB/s and its check took 26 s. Two earlier tries that day ended short
+  when Wi-Fi stalled (once with a 5 s send timeout, then 80 % ping loss), and the module dropped
+  off the network until the power cycle.
 
 ---
 
