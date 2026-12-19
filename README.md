@@ -21,7 +21,7 @@ is busy, checked after boot) and the SD card.
 There is a web page for people, an HTTP API, and a PC tool (`tools/link.py`, Python standard
 library only).
 
-**Status (v0.5.0; history in [CHANGELOG.md](CHANGELOG.md)).** Run on an ESP32-S3-DevKitC clone
+**Status (v0.6.3; history in [CHANGELOG.md](CHANGELOG.md)).** Run on an ESP32-S3-DevKitC clone
 with a Teensy 4.1 in a robot controller:
 - The 134-baud request brings up the bootloader in 0.5 s. A 334 KB image went in 11 s over Wi-Fi:
   5.9 s to upload and store, then 4.6 s to write 323 blocks, boot and answer `<KP>`.
@@ -30,6 +30,10 @@ with a Teensy 4.1 in a robot controller:
 - Files came off the card at 620-940 KB/s (51.1 MB in 67 s), byte-identical to cable copies. A 2 MB
   file went on in 6.6 s, read back and compared.
 - The ESP32's own update over the air took 12 s.
+- **Open:** a second DevKitC clone, at -50 dBm on a busy channel, sent at 17-1061 KB/s in
+  `link.py speed` (Wi-Fi alone), and under load its network stopped answering it. It rejoins by
+  itself within 30 s (v0.6.1), and downloads go on from where they stopped (v0.6.3): 31.3 MB came
+  through two rejoins in 283 s, at 111 KB/s overall. The phone set-up of v0.6.0 is not tested yet.
 - **Not run yet:** recovery from an image that never starts USB (bench step 5), the XIAO board, and
   the Teensy 4.0 and MicroMod, which use the same bootloader protocol.
 
@@ -121,26 +125,47 @@ The defaults are compiled in (`src/LinkConfig.h`):
 | Setting | Default |
 |---|---|
 | Hostname (mDNS) | `teensylink`, so `teensylink.local` |
-| Access point | `TeensyLink`, password `teensylink` |
+| Access point | named after the hostname, password `teensylink` |
 | PROGRAM pin | GPIO4 |
 
 Everyone can read those defaults, so set your own in **`src/LinkLocal.h`**, which git ignores and
 `LinkConfig.h` reads first when it exists:
 
 ```c
-#define LINK_HOSTNAME_DEFAULT "mybot"     // mybot.local, until the page or console sets another
-#define LINK_AP_SSID "MyBot-Link"
+#define LINK_HOSTNAME_DEFAULT "mybot"     // mybot.local and the access point "mybot", until the
+                                          // page or console sets another
 #define LINK_AP_PASS "a-long-passphrase"  // WPA2: 8 to 63 characters
 #define PIN_TEENSY_PROGRAM 5              // -1 when not wired
 ```
 
 Build clean after adding the file (`pio run -t clean`), because the build does not know it yet.
-The hostname can also be set at run time, on the page or the console; that is kept in NVS.
+The hostname can also be set at run time, on the page or the console; that is kept in NVS. Since
+v0.6.0 the access point takes the hostname as its name (`LINK_AP_SSID` is gone).
 
 ## First start: Wi-Fi
 
 The ESP32 joins **2.4 GHz** networks only. A router whose main name is 5 GHz only usually has a
 second name for 2.4 GHz.
+
+**From a phone, tablet or laptop (the access point).** A module with no network saved opens its
+own access point at once; one whose saved networks are all out of range opens it after 15 s. The
+access point is named after the module's hostname (`teensylink` unless you
+[set another](#your-own-settings)), with the access-point password.
+1. Join that access point. The page opens by itself, as at a hotel's Wi-Fi: the module answers
+   every name with its own address and sends the phone's "am I online?" check to its page. If
+   nothing opens, browse to http://192.168.4.1/.
+2. The Wi-Fi part comes first there, with the networks it hears. Tap one (or type a hidden
+   network's name), give its password, and check the hostname: it names this unit,
+   `<hostname>.local` on the network and the access point's name from then on.
+3. **Save and join.** The module joins with its access point still up, and the page shows where
+   it went: `http://<hostname>.local/` and its address on that network. The phone may drop off the
+   access point for a few seconds while the module moves to that network's channel; it joins it
+   again by itself. A wrong password shows on the page, and the module tries again every 30 s.
+4. Switch the phone back to your network. Once the module is on a network, its access point closes
+   2 min after the last device leaves it.
+
+`py tools/link.py --host 192.168.4.1 wifi --ssid … --password …` does the same from a laptop on
+the access point, and `wifi --scan` lists what it hears.
 
 **Over the serial console** (the DevKitC's COM port, 115200):
 1. Open it with `pio device monitor -e devkitc` from this folder. Opening it does not reset the
@@ -148,24 +173,24 @@ second name for 2.4 GHz.
 2. Type `scan` to list the 2.4 GHz networks the module hears.
 3. Type `wifi <name>`, then the password (echoed as `*`, never logged). Press Enter at the
    hostname prompt to keep the current hostname; whatever you type there becomes the new one.
-4. The module saves the network. With no network joined yet it restarts and logs
+4. The module saves the network, joins it if it is on none, and logs
    `wifi: joined <name> as <ip> (<hostname>.local)`.
 
-Other console commands: `networks` (the saved ones), `forget <name>`, `status`, `restart`, `help`.
+Other console commands: `networks` (the saved ones), `forget <name>`, `ap` (open the access
+point), `status`, `restart`, `help`.
+
+**Setting it up again later.** On a network, the page's **Open the access point** button (or
+`ap` on the console, or `link.py wifi --ap`) opens the access point beside the network, for a
+phone, until 2 min after its last device leaves. A new hostname applies at once to `.local`; the
+access point takes it the next time it opens.
 
 **Several networks.** Up to 5 are kept, say the office and home. At start-up the module scans and
 joins the strongest saved network it hears, trying the others in turn if that fails; a hidden
 network, which a scan doesn't name, is tried too. Of a network with several access points (an
 office), it joins the strongest one. Adding a network keeps the others, and while
 the module is on one it stays there: the new one is used the next time it looks (a restart, or a
-network gone for 15 s). Saving the same name again changes its password.
-
-**Through the access point.** With no network saved, the module starts its access point
-(`TeensyLink` unless you set another) with its page at http://192.168.4.1/. Save your networks
-there, or run `py tools/link.py --host 192.168.4.1 wifi --ssid … --password …` once for each;
-`wifi --list` and `wifi --forget <name>` manage them. A phone may send
-the page's request over mobile data, because the access point has no internet; the page then times
-out. Turn mobile data off first.
+network gone for 15 s). Saving the same name again changes its password. `wifi --list` and
+`wifi --forget <name>` manage them from a PC.
 
 **What is kept.** The networks stay in the ESP32's NVS through power cycles, `pio run -t upload`
 and over-the-air updates; only `pio run -t erase` clears them.
@@ -173,12 +198,38 @@ and over-the-air updates; only `pio run -t erase` clears them.
 **When it fails.** If no saved network is joined within 15 s (15 s more once a network has
 accepted the module and its DHCP server is slow to give an address), the access point comes up
 beside the client and the module tries again every 30 s, with a new scan each round. A network it was on
-that is gone for 15 s starts the same search. The log gives the reason once:
-- 201: the network is not found (5 GHz, or the name is wrong);
-- 15, 202 or 204: the password is wrong.
+that is gone for 15 s starts the same search. The page, `status` and the log give the reason:
+- 201: the network is not found (5 GHz, out of range, or the name is wrong);
+- 15, 202 or 204: the password is wrong;
+- 210 or 211: the network's security does not match (an open network given a password, or WPA3 only).
 
-**Windows and `.local` names.** Python on Windows took 7 s to resolve a `.local` name, against
-50-60 ms by IP. Give the module a DHCP reservation and set `TEENSYLINK_HOST` to its IP.
+**When it drops off.** While joined, the module pings its gateway every 5 s. If the gateway stops
+answering for 30 s, the network has dropped the module without telling it, and the module leaves
+and joins again. Off every network for 5 minutes, it restarts, unless a phone is on its access
+point or a flash is running. A task that holds a core for 5 s restarts it too (the task
+watchdog). The log survives all of these restarts, so `link.py log` afterwards shows what led up
+to one, and `link.py status` says what started the module. Only a power-on clears the log. After a
+crash, the log also has two `crash:` lines: the reason, the task on each core, and a backtrace.
+`addr2line -pfiaC -e .pio/build/<env>/firmware.elf <addresses>` (the xtensa toolchain's, from the
+build that crashed) names the functions.
+
+**Which access point.** `link.py status`, the page and `/api/status` give the access point's
+address (BSSID) and channel, and `wifi --scan` lists every access point it hears. On a network with
+repeaters, that tells which one the module is on. An address whose first byte ends in 2, 6, A or E
+is locally administered, which repeaters and second network names often use. The module joins the
+strongest access point of a network it hears, and again whenever it rejoins.
+
+**Slow or dropping under load.** `link.py speed --mb 30` times Wi-Fi alone: the module sends a
+pattern from RAM, with no USB or card involved (`--psram` sends from the download buffer, as a
+download does). If that is slow too, the radio is the limit. On a board whose 3.3 V supply sags
+when it transmits, a lower transmit power can steady it: `link.py wifi --txpower 13` (saved; 0
+returns to the default, 20 dBm). A strong signal (-60 dBm or better) loses little by it.
+
+**Windows and `.local` names.** Asked for any address, Windows also waits for an IPv6 one, which
+the module never gives: 2.7-7.3 s for a `.local` name. `link.py` asks for IPv4 alone, once (70 ms),
+and uses that address for the whole command, so `teensylink.local` is as quick as an IP and follows
+the module to a new address. A browser still waits those seconds on the first page; bookmark the
+address if that matters.
 
 ## What the Teensy's firmware can answer
 
@@ -220,7 +271,11 @@ terminal on the bridge stays connected.
 - the Teensy's state, the bridge and the two image slots;
 - upload and flash, roll back, restart the Teensy, and enter the bootloader;
 - the SD card: a download link per file, and an upload box;
-- Wi-Fi settings, the ESP32's own update, and its log.
+- Wi-Fi: where it is, the networks it hears, the saved ones, the hostname, and a button that
+  opens the access point;
+- the ESP32's own update, and its log.
+
+Opened from the access point (http://192.168.4.1/), the page puts the Wi-Fi set-up first.
 
 **The PC tool**, `tools/link.py` (Python 3.8 or later, standard library only):
 
@@ -232,7 +287,8 @@ py tools/link.py rollback
 py tools/link.py info firmware.hex                         # size, CRC, blocks: as the module computes them
 py tools/link.py term                                      # the USB serial as a terminal; Ctrl-] quits
 py tools/link.py rate --seconds 10                         # Teensy -> PC throughput over the bridge
-py tools/link.py log                                       # the module's own log
+py tools/link.py speed --mb 30                             # Wi-Fi alone, module -> PC, no USB
+py tools/link.py log                                       # the module's own log (kept across restarts)
 ```
 
 `flash` parses the hex itself, uploads it, and checks the module's size, CRC and block count
@@ -261,7 +317,12 @@ py tools/link.py sd-close                  # after an interrupted command: the c
   is kept and listed, and `--replace` fetches it.
 - A file arrives through a `.part` file and is kept only if its size matches the card's and its
   SHA-256 matches the module's own, read over USB again into the module's RAM (about as long as the
-  download; `--no-verify` skips it). A short or changed download is tried up to 3 times.
+  download; `--no-verify` skips it).
+- A download that stops partway (a Wi-Fi stall, the module rejoining or restarting) goes on from
+  where it stopped. `link.py` waits up to 3 minutes for the module and asks for the rest; after a
+  restart it opens the card again. Before the rest flows, the module reads the file over USB again
+  up to that point (about 1 s per MB). A changed download is tried again from the start, up to 3
+  times. Any client can do the same with `Range: bytes=B-` (`curl -C -`) or `?from=B`.
 - `put` holds the file in the module's memory, writes it, reads it back and compares it by SHA-256.
 - The page has the same under "SD card".
 
@@ -339,7 +400,10 @@ type), and serves the files over HTTP. What MTP_Teensy needs, found on the bench
   reader pauses before each 16 KB read, never past the Teensy's 50 ms; past three quarters it also
   reads 4 KB, and past seven eighths 512 bytes, which takes USB down to about 13 KB/s. If the buffer
   still fills, the download ends short with the file's start unbroken, the log says "data lost",
-  and `link.py` tries the file again.
+  and `link.py` goes on from there.
+- **No GetPartialObject.** MTP_Teensy's (as of 2024-09) sends the wrong bytes for an offset above
+  0: its loop runs from the offset up to the byte count. So a download that goes on from byte B
+  reads the file from the start and drops the first B bytes.
 - **PSRAM at 40 MHz.** At 80 MHz an N16R8 clone set bits in downloads passing through its PSRAM
   (296 bytes in two copies of a 12 MB file, mostly bit 2), where neither USB's nor TCP's checks
   see it. At 40 MHz four copies came through whole, and `link.py fetch` checks every file anyway.
@@ -390,6 +454,10 @@ count must match `py tools/link.py info` on the same file.
 - **No authentication.** Anyone who can reach the module can flash the Teensy, read and write its
   card, and use its serial. Use it on a network you trust, and set your own access-point password
   ([your own settings](#your-own-settings)): the default one is public.
+- **The access point** is WPA2. While it is up, the module answers every DNS name with its own
+  address on UDP port 53 (devices on the access point ask it because its DHCP names it; nothing on
+  your network does), and any page it doesn't have, asked on 192.168.4.1, redirects to its own. On a network, it closes 2 min after its
+  last device leaves.
 - **Image size.** At most 2 MB per slot.
 - **The `<KT>` check** shares the serial with a connected terminal. A client typing at that moment
   can corrupt the frame, and the check then needs `force`.
@@ -411,10 +479,11 @@ count must match `py tools/link.py info` on the same file.
 | `src/TeensyProbe.c` | `<K…>` questions over the serial: `<KT>`, `<KP>`, `<KM>`, and `/api/teensy/query` |
 | `src/MtpHost.c` | The SD card over the Teensy's MTP interface: open, list, read, write, delete |
 | `src/Bridge.c` | TCP port 2323 |
-| `src/WifiLink.c` | Wi-Fi client of up to 5 saved networks (the strongest heard), the access-point fallback, mDNS, the scan |
-| `src/Console.c` | The setup console on the ESP32's UART: `wifi`, `networks`, `forget`, `scan`, `status`, `restart` |
+| `src/WifiLink.c` | Wi-Fi client of up to 5 saved networks (the strongest heard), the access point (named after the hostname; fallback, set-up, closes when unused), mDNS, the scan, the gateway check and restart when off the network, the transmit power limit |
+| `src/CaptiveDns.c` | While the access point is up: every DNS name is the module, so a phone opens its page by itself |
+| `src/Console.c` | The setup console on the ESP32's UART: `wifi`, `networks`, `forget`, `scan`, `ap`, `status`, `restart` |
 | `src/WebApi.c`, `src/index.html` | The HTTP API and the page |
-| `src/LinkLog.c` | The log kept for `/api/log` |
+| `src/LinkLog.c` | The log kept for `/api/log`, across restarts; what started the module |
 | `tools/link.py` | The PC side |
 | `tools/test_hex_host.c` | The parser's host test |
 

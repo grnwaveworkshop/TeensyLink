@@ -3,6 +3,7 @@
 // image, and its SD card over MTP. Use and design: README.md.
 
 #include "Bridge.h"
+#include "CaptiveDns.h"
 #include "Console.h"
 #include "ImageStore.h"
 #include "LinkConfig.h"
@@ -31,7 +32,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     Log_Init();
-    ESP_LOGI(kTag, "TeensyLink %s", LINK_VERSION);
+    ESP_LOGI(kTag, "TeensyLink %s (started by: %s)", LINK_VERSION, Log_ResetText());
     Console_Start();  // before Wi-Fi, which can wait 15 s for a saved network
 
     ESP_ERROR_CHECK(Img_Init());
@@ -42,6 +43,7 @@ void app_main(void)
     ESP_ERROR_CHECK(Wifi_Start());
     ESP_ERROR_CHECK(Bridge_Start());
     ESP_ERROR_CHECK(Web_Start());
+    if (Dns_Start() != ESP_OK) ESP_LOGW(kTag, "no DNS: a phone on the access point must open http://192.168.4.1/ itself");
 
     // This build reached the network: keep it (an OTA build that never gets here reverts)
     esp_ota_mark_app_valid_cancel_rollback();

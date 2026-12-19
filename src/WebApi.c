@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
 
 static const char* kTag = "web";
 
@@ -176,14 +177,20 @@ static esp_err_t StatusHandler(httpd_req_t* req)
     const TeensyState t = Usb_State();
 
     sJson[0] = '\0';
-    Add("{\"link\":{\"version\":\"%s\",\"uptimeS\":%lu,\"freeHeap\":%lu},", LINK_VERSION,
-        (unsigned long)(esp_timer_get_time() / 1000000), (unsigned long)esp_get_free_heap_size());
+    Add("{\"link\":{\"version\":\"%s\",\"uptimeS\":%lu,\"freeHeap\":%lu,\"reset\":\"%s\"},", LINK_VERSION,
+        (unsigned long)(esp_timer_get_time() / 1000000), (unsigned long)esp_get_free_heap_size(), Log_ResetText());
 
     Add("\"wifi\":{");
     AddStr("ssid", w.ssid);
-    Add(",\"connected\":%s,\"ip\":\"%s\",\"rssi\":%d,\"ap\":%s,", w.staConnected ? "true" : "false", w.staIp,
-        w.rssi, w.apOn ? "true" : "false");
+    Add(",\"connected\":%s,\"ip\":\"%s\",\"rssi\":%d,\"bssid\":\"%s\",\"ch\":%d,\"ap\":%s,",
+        w.staConnected ? "true" : "false", w.staIp, w.rssi, w.bssid, w.channel, w.apOn ? "true" : "false");
+    Add("\"txDbm\":%d,\"txSaved\":%d,\"drops\":%lu,\"rejoins\":%lu,", w.txDbm, w.txSaved, (unsigned long)w.drops,
+        (unsigned long)w.rejoins);
     AddStr("hostname", w.hostname);
+    Add(",");
+    AddStr("apSsid", w.apSsid);
+    Add(",");
+    AddStr("lastFail", w.lastFail);
     Add(",\"saved\":[");
     for (int i = 0; i < w.savedCount; i++) {
         Add("%s\"", i ? "," : "");
@@ -575,6 +582,10 @@ static esp_err_t QueryHandler(httpd_req_t* req)
 // below ~300 KB/s, and Wi-Fi has run at 50-200 KB/s for minutes. Past three quarters the reads
 // shrink too (kSlowPiece, past seven eighths kSlowestPiece, with kPauseMaxMs): ~100 and ~13 KB/s.
 // On a loss the reader stops passing data, so what was sent is the file's start, unbroken.
+//
+// A download can go on from where one broke off (from=B, or "Range: bytes=B-"): the reader takes
+// the file off USB from the start at full speed and drops the first B bytes (~1 s per MB), since
+// MTP_Teensy's GetPartialObject sends the wrong bytes for an offset above 0 (as of 2024-09).
 enum {
     kStreamPsram = 4 * 1024 * 1024,
     kStreamInternal = 56 * 1024,
@@ -588,6 +599,7 @@ enum {
 
 static StreamBufferHandle_t sStream;
 static StaticStreamBuffer_t sStreamStruct;
+static uint8_t* sStreamMem;  // its storage in PSRAM (NULL on a board without): the speed test's source
 static size_t sStreamCap;
 static size_t sStreamPeak;  // the fullest the buffer got in a download
 
@@ -597,6 +609,7 @@ static StreamBufferHandle_t CreateStream(void)
     if (mem) {
         ESP_LOGI(kTag, "download buffer: %u KB in PSRAM", (unsigned)(kStreamPsram / 1024));
         sStreamCap = kStreamPsram;
+        sStreamMem = mem;
         return xStreamBufferCreateStatic(kStreamPsram, 1, mem, &sStreamStruct);
     }
     for (size_t sz = kStreamInternal; sz >= 16 * 1024; sz -= 8 * 1024) {
@@ -613,11 +626,21 @@ static uint32_t sReadHandle;
 static volatile bool sReadDone, sReadLost, sReadDiscard;
 static volatile esp_err_t sReadErr;
 static volatile uint32_t sReadBytes;
+static uint32_t sSkipLeft;  // bytes still to drop before the part asked for (from=)
 
 static bool StreamSinkFn(void* ctx, const uint8_t* data, size_t len)
 {
     (void)ctx;
     if (sReadDiscard) return true;  // a speed test, or the client left: read on to the end
+    if (sSkipLeft > 0) {           // before the part asked for: USB at full speed, nothing sent
+        if (len <= sSkipLeft) {
+            sSkipLeft -= (uint32_t)len;
+            return true;
+        }
+        data += sSkipLeft;
+        len -= sSkipLeft;
+        sSkipLeft = 0;
+    }
     const int64_t t0 = esp_timer_get_time();
     if (xStreamBufferSend(sStream, data, len, pdMS_TO_TICKS(kStreamWaitMs)) < len) {
         sReadLost = true;
@@ -665,16 +688,45 @@ static esp_err_t SdFileHandler(httpd_req_t* req)
     const bool speedTest = QueryInt(req, "discard", 0) != 0;  // read over USB only, send nothing
     static MtpEntry e;
     if (MtpHost_Info(h, &e) != ESP_OK || e.isDir) return SendResult(req, false, "no such file");
+    uint32_t from = speedTest ? 0 : (uint32_t)QueryInt(req, "from", 0);
+    bool ranged = false;
+    char range[40];
+    if (!speedTest && httpd_req_get_hdr_value_str(req, "Range", range, sizeof(range)) == ESP_OK &&
+        strncmp(range, "bytes=", 6) == 0 && strchr(range, ',') == NULL) {
+        char* end = NULL;
+        const unsigned long b = strtoul(range + 6, &end, 10);
+        if (end != range + 6 && *end == '-' && end[1] == '\0') {  // "bytes=B-" only: the rest of the file
+            from = (uint32_t)b;
+            ranged = true;
+        }
+    }
+    if (from > 0 && from >= e.size) {
+        sJson[0] = '\0';
+        Add("{\"ok\":false,");
+        AddStr("message", "from= is at or past the end of the file");
+        Add("}");
+        return SendJson(req, ranged ? "416 Range Not Satisfiable" : "400 Bad Request");
+    }
     if (sStream == NULL && !speedTest) sStream = CreateStream();
     if (sStream == NULL && !speedTest) return SendResult(req, false, "no memory for the download buffer");
 
-    static char disposition[96], size[16];  // the server keeps the pointers until it sends the headers
+    // The server keeps these pointers until it sends the headers
+    static char disposition[96], size[16], fromText[16], contentRange[48];
     if (!speedTest) {
         snprintf(disposition, sizeof(disposition), "attachment; filename=\"%s\"", e.name);
         snprintf(size, sizeof(size), "%lu", (unsigned long)e.size);
+        snprintf(fromText, sizeof(fromText), "%lu", (unsigned long)from);
         httpd_resp_set_type(req, "application/octet-stream");
         httpd_resp_set_hdr(req, "Content-Disposition", disposition);
         httpd_resp_set_hdr(req, "X-File-Size", size);
+        httpd_resp_set_hdr(req, "X-From", fromText);  // where this part starts: 0, or from= / Range
+        httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
+        if (ranged) {
+            snprintf(contentRange, sizeof(contentRange), "bytes %lu-%lu/%lu", (unsigned long)from,
+                     (unsigned long)e.size - 1, (unsigned long)e.size);
+            httpd_resp_set_status(req, "206 Partial Content");
+            httpd_resp_set_hdr(req, "Content-Range", contentRange);
+        }
     }
 
     if (sStream) xStreamBufferReset(sStream);
@@ -683,26 +735,35 @@ static esp_err_t SdFileHandler(httpd_req_t* req)
     sReadLost = false;
     sStreamPeak = 0;
     sReadDiscard = speedTest;
+    sSkipLeft = from;
     const int64_t t0 = esp_timer_get_time();
     if (xTaskCreate(ReaderTask, "mtp_read", 4096, NULL, 7, NULL) != pdPASS) {
         return SendResult(req, false, "could not start the reader");
     }
     static uint8_t piece[kSendPiece];
+    unsigned long sent = 0;
     bool clientOk = !speedTest;
     while (speedTest && !sReadDone) vTaskDelay(pdMS_TO_TICKS(20));
     while (!speedTest) {
         const size_t n = xStreamBufferReceive(sStream, piece, sizeof(piece), pdMS_TO_TICKS(50));
-        if (n > 0 && clientOk && httpd_resp_send_chunk(req, (const char*)piece, (ssize_t)n) != ESP_OK) {
-            clientOk = false;
-            sReadDiscard = true;
+        if (n > 0 && clientOk) {
+            if (httpd_resp_send_chunk(req, (const char*)piece, (ssize_t)n) == ESP_OK) {
+                sent += n;
+            } else {
+                clientOk = false;
+                sReadDiscard = true;
+            }
         }
         if (n == 0 && sReadDone && xStreamBufferIsEmpty(sStream)) break;
     }
     const unsigned long ms = (unsigned long)((esp_timer_get_time() - t0) / 1000);
-    const unsigned long bytes = speedTest ? (unsigned long)e.size : (unsigned long)sReadBytes;
+    const unsigned long bytes = speedTest ? (unsigned long)e.size : sent;  // sent to the client
     const bool ok = (sReadErr == ESP_OK) && !sReadLost && (speedTest || clientOk);
-    ESP_LOGI(kTag, "%s%s: %lu bytes in %lu ms (%lu KB/s), buffer peak %lu KB%s", speedTest ? "USB read test, " : "",
-             e.name, bytes, ms, ms ? bytes / ms : 0UL, (unsigned long)(sStreamPeak / 1024),
+    static char fromNote[32];
+    fromNote[0] = '\0';
+    if (from > 0) snprintf(fromNote, sizeof(fromNote), " from byte %lu", (unsigned long)from);
+    ESP_LOGI(kTag, "%s%s%s: %lu bytes in %lu ms (%lu KB/s), buffer peak %lu KB%s", speedTest ? "USB read test, " : "",
+             e.name, fromNote, bytes, ms, ms ? bytes / ms : 0UL, (unsigned long)(sStreamPeak / 1024),
              ok ? "" : (sReadLost ? ", data lost: Wi-Fi fell behind" : (clientOk ? ", USB read failed" : ", client left")));
     if (speedTest) {
         sJson[0] = '\0';
@@ -729,19 +790,21 @@ static bool ReadForm(httpd_req_t* req, char* form)
     return true;
 }
 
-// Adds a network (or a new password for a saved one) and/or a hostname. The others stay saved.
-// Restarts only when it must: not joined to any network, or a new hostname.
+// Adds a network (or a new password for a saved one) and/or a hostname; the others stay saved.
+// Not on a network, the module tries it at once with the access point kept up, so the page that
+// sent it shows the result. A new hostname applies at once; the access point takes it when it
+// next opens. Nothing restarts.
 static esp_err_t WifiHandler(httpd_req_t* req)
 {
     char form[kFormMax];
     if (!ReadForm(req, form)) return SendResult(req, false, "bad form");
 
     char ssid[40] = "", pass[72] = "", host[40] = "";
-    const bool hasSsid = FormField(form, "ssid", ssid, sizeof(ssid));
+    FormField(form, "ssid", ssid, sizeof(ssid));
     FormField(form, "pass", pass, sizeof(pass));
     FormField(form, "host", host, sizeof(host));
     const WifiStatus before = Wifi_Status();
-    const esp_err_t err = Wifi_Save(hasSsid ? ssid : NULL, pass, host);
+    const esp_err_t err = Wifi_Save(ssid, pass, host);
     memset(pass, 0, sizeof(pass));
     memset(form, 0, sizeof(form));
     if (err == ESP_ERR_NO_MEM) {
@@ -751,15 +814,119 @@ static esp_err_t WifiHandler(httpd_req_t* req)
         return SendResult(req, false, "not saved: SSID up to 32 characters, password 8-64 (or none), "
                                       "hostname letters, digits and '-'");
     }
-    const bool hostChanged = host[0] && strcmp(host, before.hostname) != 0;
-    if (before.staConnected && !hostChanged) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "saved; staying on %s", before.ssid);
-        return SendResult(req, true, msg);
+    char msg[160];
+    if (ssid[0] && !before.staConnected) {
+        Wifi_JoinNow();
+        snprintf(msg, sizeof(msg), "saved; joining %s", ssid);
+    } else if (ssid[0]) {
+        snprintf(msg, sizeof(msg), "saved; staying on %s (it joins the strongest saved network when it next looks)",
+                 before.ssid);
+    } else {
+        strlcpy(msg, "saved", sizeof(msg));
     }
-    SendResult(req, true, "saved; restarting");
-    RestartSoon();
-    return ESP_OK;
+    if (host[0] && strcmp(host, before.hostname) != 0) {
+        const size_t n = strlen(msg);
+        snprintf(msg + n, sizeof(msg) - n, "; now %s.local", host);
+    }
+    return SendResult(req, true, msg);
+}
+
+// The networks the module hears, strongest first (a scan: ~3 s, and the access point's clients
+// may notice it).
+static esp_err_t WifiScanHandler(httpd_req_t* req)
+{
+    static WifiNetwork nets[24];
+    const int n = Wifi_Scan(nets, 24);
+    if (n < 0) return SendResult(req, false, "the radio is busy joining a network: try again in a few seconds");
+    sJson[0] = '\0';
+    Add("{\"ok\":true,\"networks\":[");
+    for (int i = 0; i < n; i++) {
+        Add("%s{", i ? "," : "");
+        AddStr("ssid", nets[i].ssid);
+        Add(",\"bssid\":\"%s\",\"rssi\":%d,\"ch\":%d,\"auth\":\"%s\"}", nets[i].bssid, nets[i].rssi,
+            nets[i].channel, nets[i].auth);
+    }
+    Add("]}");
+    return SendJson(req, "200 OK");
+}
+
+static esp_err_t WifiApHandler(httpd_req_t* req)
+{
+    const WifiStatus w = Wifi_Status();
+    if (w.apOn) return SendResult(req, true, "the access point is up already");
+    Wifi_OpenAp();
+    char msg[160];
+    snprintf(msg, sizeof(msg), "access point %s opening (http://192.168.4.1/); on a network it closes %d min after "
+             "its last client leaves", w.hostname, kApIdleCloseMs / 60000);
+    return SendResult(req, true, msg);
+}
+
+// The transmit power limit: dbm=2..20, or 0 for the radio's default; saved.
+static esp_err_t WifiTxPowerHandler(httpd_req_t* req)
+{
+    char form[kFormMax];
+    char v[8] = "";
+    if (!ReadForm(req, form) || !FormField(form, "dbm", v, sizeof(v)) || !v[0]) {
+        return SendResult(req, false, "dbm= missing: 2 to 20, or 0 for the default");
+    }
+    const int dbm = atoi(v);
+    const esp_err_t err = Wifi_SetTxPower(dbm);
+    if (err == ESP_ERR_INVALID_ARG) return SendResult(req, false, "dbm: 2 to 20, or 0 for the default");
+    if (err != ESP_OK) return SendResult(req, false, esp_err_to_name(err));
+    char msg[96];
+    if (dbm) {
+        snprintf(msg, sizeof(msg), "transmit power: at most %d dBm, saved", dbm);
+    } else {
+        snprintf(msg, sizeof(msg), "transmit power: the default (%d dBm)", CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+    }
+    return SendResult(req, true, msg);
+}
+
+// Wi-Fi alone, without USB: sends kb KB of a pattern (default 10 MB) from internal RAM, or with
+// psram=1 from the download buffer in PSRAM, as a download does. The client times it; the log
+// gets the module's view.
+static esp_err_t WifiSpeedHandler(httpd_req_t* req)
+{
+    const long kb = QueryInt(req, "kb", 10240);
+    if (kb < 1 || kb > 1024 * 1024) return SendResult(req, false, "kb: 1 to 1048576");
+    const bool psram = QueryInt(req, "psram", 0) != 0;
+    if (psram && sStream == NULL) sStream = CreateStream();
+    if (psram && (sStream == NULL || sStreamMem == NULL)) return SendResult(req, false, "no PSRAM buffer on this board");
+
+    static uint8_t piece[kSendPiece];
+    for (size_t i = 0; i < sizeof(piece); i++) piece[i] = (uint8_t)(i * 7 + 3);
+    if (psram) memset(sStreamMem, 0x5a, sStreamCap);
+    static char size[16];
+    snprintf(size, sizeof(size), "%lu", (unsigned long)kb * 1024UL);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "X-File-Size", size);
+
+    const uint64_t total = (uint64_t)kb * 1024;
+    uint64_t sent = 0;
+    size_t at = 0;  // in the PSRAM buffer
+    bool ok = true;
+    const int64_t t0 = esp_timer_get_time();
+    while (sent < total) {
+        const size_t n = (total - sent < kSendPiece) ? (size_t)(total - sent) : kSendPiece;
+        const uint8_t* src = piece;
+        if (psram) {
+            if (at + n > sStreamCap) at = 0;
+            src = sStreamMem + at;
+            at += n;
+        }
+        if (httpd_resp_send_chunk(req, (const char*)src, (ssize_t)n) != ESP_OK) {
+            ok = false;
+            break;
+        }
+        sent += n;
+    }
+    const unsigned long ms = (unsigned long)((esp_timer_get_time() - t0) / 1000);
+    const WifiStatus w = Wifi_Status();
+    ESP_LOGI(kTag, "Wi-Fi speed test from %s: %lu of %lu KB in %lu ms (%lu KB/s), %d dBm, at most %d dBm out%s",
+             psram ? "PSRAM" : "RAM", (unsigned long)(sent / 1024), (unsigned long)kb, ms,
+             ms ? (unsigned long)(sent / ms) : 0UL, w.rssi, w.txDbm, ok ? "" : ", the client left");
+    if (!ok) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, NULL, 0);
 }
 
 static esp_err_t WifiForgetHandler(httpd_req_t* req)
@@ -803,9 +970,44 @@ static esp_err_t OtaHandler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// True when the request came in on the access point's address (192.168.4.1), not the network's.
+static bool ArrivedOnAp(httpd_req_t* req)
+{
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(httpd_req_to_sockfd(req), (struct sockaddr*)&local, &len) != 0) return false;
+    uint32_t addr;
+    if (local.ss_family == AF_INET) {
+        addr = ((const struct sockaddr_in*)&local)->sin_addr.s_addr;
+    } else if (local.ss_family == AF_INET6) {  // a dual-stack socket: IPv4 as ::ffff:a.b.c.d
+        memcpy(&addr, &((const struct sockaddr_in6*)&local)->sin6_addr.s6_addr[12], 4);
+    } else {
+        return false;
+    }
+    return addr == Wifi_ApIp();
+}
+
+// A page the module doesn't have. Asked on the access point, it is a phone checking for a captive
+// portal (/generate_204, /hotspot-detect.html, /connecttest.txt, sent here by CaptiveDns) or any
+// site: redirected to the module's page, which the phone then opens by itself. Elsewhere a 404.
+static esp_err_t NotFoundHandler(httpd_req_t* req, httpd_err_code_t err)
+{
+    (void)err;
+    if (!ArrivedOnAp(req)) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no such page");
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, "the module's page: http://192.168.4.1/");  // iOS wants a body
+}
+
 static esp_err_t RestartHandler(httpd_req_t* req)
 {
     if (Updater_Busy()) return SendResult(req, false, "a flash is running");
+    if (QueryInt(req, "crash", 0) == 1) {  // tests the crash report: the next start logs this
+        SendResult(req, true, "crashing on purpose: the log after the restart shows the report");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        abort();
+    }
     SendResult(req, true, "restarting");
     RestartSoon();
     return ESP_OK;
@@ -818,8 +1020,8 @@ esp_err_t Web_Start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 24;
-    cfg.max_open_sockets = 4;  // + its 3 internal + the bridge's 2, under CONFIG_LWIP_MAX_SOCKETS (12)
+    cfg.max_uri_handlers = 28;
+    cfg.max_open_sockets = 4;  // + its 3 internal + the bridge's 2 + DNS, under CONFIG_LWIP_MAX_SOCKETS (12)
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;
     cfg.lru_purge_enable = true;
@@ -846,10 +1048,15 @@ esp_err_t Web_Start(void)
         {.uri = "/api/teensy/query", .method = HTTP_GET, .handler = QueryHandler},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = WifiHandler},
         {.uri = "/api/wifi/forget", .method = HTTP_POST, .handler = WifiForgetHandler},
+        {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = WifiScanHandler},
+        {.uri = "/api/wifi/ap", .method = HTTP_POST, .handler = WifiApHandler},
+        {.uri = "/api/wifi/txpower", .method = HTTP_POST, .handler = WifiTxPowerHandler},
+        {.uri = "/api/wifi/speed", .method = HTTP_GET, .handler = WifiSpeedHandler},
         {.uri = "/api/ota", .method = HTTP_POST, .handler = OtaHandler},
         {.uri = "/api/restart", .method = HTTP_POST, .handler = RestartHandler},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(server, &uris[i]);
+    httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, NotFoundHandler);
     ESP_LOGI(kTag, "HTTP on port 80");
     return ESP_OK;
 }

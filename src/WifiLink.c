@@ -7,6 +7,11 @@
 // (AP+STA) and the client tries again every 30 s, each round starting with a new scan, which
 // briefly disturbs the access point's own clients. Scans, joins and the access point all run in
 // one task (Worker), so they never overlap; the console's scan waits for them.
+//
+// The access point is named after the hostname when it opens. A network saved from its page is
+// tried at once (Wifi_JoinNow) with the access point kept up, so the phone that sent it sees the
+// result; it may drop off for a moment when the radio moves to that network's channel. Once the
+// module is on a network, the access point closes after kApIdleCloseMs with no client on it.
 
 #include "WifiLink.h"
 
@@ -16,9 +21,12 @@
 #include <string.h>
 
 #include "LinkConfig.h"
+#include "Updater.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -27,6 +35,7 @@
 #include "freertos/timers.h"
 #include "mdns.h"
 #include "nvs.h"
+#include "ping/ping_sock.h"
 
 static const char* kTag = "wifi";
 static const char* kNvsSpace = "wifi";
@@ -34,7 +43,16 @@ static const char* kNvsSpace = "wifi";
 // kAssoc: a network accepted the module (a DHCP server can take another 10 s to give an address)
 enum { kGotIp = BIT0, kAssoc = BIT1, kFallbackRetryMs = 30000, kScanMax = 24, kScanWaitMs = 6000 };
 enum { kScanFreshMs = 20000 };  // a join attempt reuses a scan this recent
-enum { kNtfTry = 1u << 0, kNtfLost = 1u << 1, kNtfFallback = 1u << 2 };
+enum { kNtfTry = 1u << 0, kNtfLost = 1u << 1, kNtfFallback = 1u << 2, kNtfJoin = 1u << 3,
+       kNtfOpenAp = 1u << 4, kNtfApCheck = 1u << 5, kNtfHealth = 1u << 6, kNtfGotIp = 1u << 7 };
+enum { kApCheckMs = 10000 };  // how often an open access point counts its clients
+// The link's health, every kHealthMs. Joined: the gateway is pinged every kPingMs, and once it has
+// answered, kGwSilentMs without an answer means the network dropped the module without telling it
+// (the radio still hears the beacons): leave and join again. Off every network for kOffRestartMs
+// with no client on the access point and no flash running: restart (a radio that no longer joins;
+// the log is kept across it).
+enum { kHealthMs = 5000, kPingMs = 5000, kGwSilentMs = 30000, kOffRestartMs = 5 * 60 * 1000 };
+enum { kTxDbmMin = 2, kTxDbmMax = 20 };  // the radio's range (0.25 dBm steps, whole dBm here)
 
 typedef struct {
     char ssid[33];
@@ -44,6 +62,9 @@ typedef struct {
 static EventGroupHandle_t sEvents;
 static TimerHandle_t sRetryTimer;  // the next try, while the access point is up
 static TimerHandle_t sLostTimer;   // a joined network gone this long: look for the others
+static TimerHandle_t sApTimer;     // kApCheckMs while the access point is up
+static int sApIdleMs;              // on a network with no client on the access point (Worker)
+static uint32_t sApIp;             // the access point's address, network byte order
 static TaskHandle_t sWorker;
 static SemaphoreHandle_t sRadio;   // scans and mode changes (sRecs)
 static SemaphoreHandle_t sList;    // sNets, sNetCount
@@ -58,6 +79,14 @@ static int sRecCount = -1;   // sRecs' count, -1 before the first scan or after 
 static TickType_t sScanAt;   // when sRecs was filled
 static esp_netif_t* spSta;
 static volatile bool sFallback;
+static TimerHandle_t sHealthTimer;        // kHealthMs, always running
+static esp_ping_handle_t sPing;           // the gateway, while joined (Worker)
+static volatile uint32_t sGateway;        // its address from the last join, network byte order
+static volatile TickType_t sGwAnswerAt;   // its last answer
+static volatile bool sGwAnswered;         // it answered since the join: some never answer pings
+static TickType_t sOffSince;              // off every network since (Worker); 0 while joined
+static int sTxDbm;                        // the saved transmit power limit, 0: the radio's default
+static volatile int sLastRssi;            // the signal at the last health check while joined
 
 static int FindNet(const char* ssid)
 {
@@ -99,6 +128,8 @@ static void LoadSettings(void)
     char host[sizeof(sStatus.hostname)];
     len = sizeof(host);
     if (nvs_get_str(h, "host", host, &len) == ESP_OK && host[0]) strlcpy(sStatus.hostname, host, sizeof(host));
+    uint8_t tx = 0;
+    if (nvs_get_u8(h, "txdbm", &tx) == ESP_OK && tx >= kTxDbmMin && tx <= kTxDbmMax) sTxDbm = tx;
     nvs_close(h);
 }
 
@@ -129,6 +160,12 @@ static esp_err_t SaveList(nvs_handle_t h)
 }
 
 // Scans into sRecs (blocks ~2-3 s); the count, or -1 if the radio is busy. The caller holds sRadio.
+// "aa:bb:cc:dd:ee:ff": an access point's address. A network with repeaters has one per access point.
+static void FormatBssid(char out[18], const uint8_t b[6])
+{
+    snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5]);
+}
+
 static int ScanLocked(void)
 {
     wifi_mode_t mode;
@@ -212,32 +249,155 @@ static void TryNext(void)
     }
 }
 
-static void StartAccessPoint(bool besideClient)
+// Opens the access point, named after the hostname: alone (no network saved) or beside the
+// client (AP+STA). Worker, or Wifi_Start before the Worker has work.
+static void StartAccessPoint(bool besideClient, const char* why)
 {
+    char name[sizeof(sStatus.hostname)];
+    xSemaphoreTake(sList, portMAX_DELAY);
+    strlcpy(name, sStatus.hostname, sizeof(name));
+    xSemaphoreGive(sList);
+
     wifi_config_t ap = {0};
-    strlcpy((char*)ap.ap.ssid, LINK_AP_SSID, sizeof(ap.ap.ssid));
-    ap.ap.ssid_len = (uint8_t)strlen(LINK_AP_SSID);
+    strlcpy((char*)ap.ap.ssid, name, sizeof(ap.ap.ssid));
+    ap.ap.ssid_len = (uint8_t)strlen(name);
     strlcpy((char*)ap.ap.password, LINK_AP_PASS, sizeof(ap.ap.password));
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap.ap.max_connection = 4;
-    ap.ap.channel = 6;
+    // One radio: on a network, the access point shares its channel
+    wifi_ap_record_t joined;
+    ap.ap.channel = (sStatus.staConnected && esp_wifi_sta_get_ap_info(&joined) == ESP_OK) ? joined.primary : 6;
 
     xSemaphoreTake(sRadio, portMAX_DELAY);
     if (besideClient) {
         sFallback = true;
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
-        ESP_LOGW(kTag, "no saved network joined: access point up too, trying again every %d s",
-                 kFallbackRetryMs / 1000);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_config(WIFI_IF_AP, &ap));
     } else {
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
         ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
         ESP_ERROR_CHECK(esp_wifi_start());
-        ESP_LOGW(kTag, "no network saved");
     }
-    xSemaphoreGive(sRadio);
+    strlcpy(sStatus.apSsid, name, sizeof(sStatus.apSsid));
     sStatus.apOn = true;
-    ESP_LOGI(kTag, "access point \"%s\" (password \"%s\"): http://192.168.4.1/", LINK_AP_SSID, LINK_AP_PASS);
+    xSemaphoreGive(sRadio);
+    sApIdleMs = 0;
+    xTimerStart(sApTimer, 0);
+    // Not the password: the log is on the page, for anyone on the network
+    ESP_LOGW(kTag, "%s: access point \"%s\" up, http://192.168.4.1/", why, name);
+}
+
+// On a network, closes the access point once no client has been on it for kApIdleCloseMs. Worker.
+static void CheckAccessPoint(void)
+{
+    if (!sStatus.apOn) {
+        xTimerStop(sApTimer, 0);
+        return;
+    }
+    wifi_sta_list_t clients;
+    const int n = esp_wifi_ap_get_sta_list(&clients) == ESP_OK ? clients.num : 0;
+    if (!sStatus.staConnected || n > 0) {
+        sApIdleMs = 0;
+        return;
+    }
+    sApIdleMs += kApCheckMs;
+    if (sApIdleMs < kApIdleCloseMs) return;
+    xSemaphoreTake(sRadio, portMAX_DELAY);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_STA));
+    sFallback = false;
+    sStatus.apOn = false;
+    sStatus.apSsid[0] = '\0';
+    xSemaphoreGive(sRadio);
+    xTimerStop(sApTimer, 0);
+    ESP_LOGI(kTag, "access point closed: on %s, no client on it for %d s", sStatus.ssid, kApIdleCloseMs / 1000);
+}
+
+// Wifi_JoinNow, in the Worker: the saved networks now, the access point kept up.
+static void JoinNow(void)
+{
+    if (sStatus.staConnected) return;
+    if (!sStatus.apOn && !sFallback) return;  // starting up: this round or the next includes it
+    if (!sFallback) {  // the access point alone (no network was saved): the client beside it
+        xSemaphoreTake(sRadio, portMAX_DELAY);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
+        sFallback = true;
+        xSemaphoreGive(sRadio);
+    }
+    xTimerStop(sRetryTimer, 0);
+    sStatus.lastFail[0] = '\0';
+    sCandPos = sCandCount;  // a new list, with the new network (from the last scan if it is fresh)
+    TryNext();
+}
+
+static void OnPingAnswer(esp_ping_handle_t h, void* arg)
+{
+    (void)h;
+    (void)arg;
+    sGwAnswerAt = xTaskGetTickCount();
+    sGwAnswered = true;
+}
+
+// A join: ping its gateway (a new session: the network may be another one). Worker.
+static void WatchGateway(void)
+{
+    if (sPing) {  // the old session's task ends by itself within its interval
+        esp_ping_stop(sPing);
+        esp_ping_delete_session(sPing);
+        sPing = NULL;
+    }
+    sGwAnswered = false;
+    if (sGateway == 0) return;
+    esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+    cfg.target_addr.type = IPADDR_TYPE_V4;
+    cfg.target_addr.u_addr.ip4.addr = sGateway;
+    cfg.count = ESP_PING_COUNT_INFINITE;
+    cfg.interval_ms = kPingMs;
+    cfg.timeout_ms = 3000;
+    cfg.data_size = 8;
+    const esp_ping_callbacks_t cbs = {.on_ping_success = OnPingAnswer};
+    if (esp_ping_new_session(&cfg, &cbs, &sPing) != ESP_OK) {
+        sPing = NULL;
+        ESP_LOGW(kTag, "could not start pinging the gateway: no check for a silent network");
+        return;
+    }
+    esp_ping_start(sPing);
+}
+
+// Every kHealthMs (see kGwSilentMs, kOffRestartMs). Worker.
+static void CheckHealth(void)
+{
+    const TickType_t now = xTaskGetTickCount();
+    if (sStatus.staConnected) {
+        sOffSince = 0;
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) sLastRssi = ap.rssi;
+        if (sGwAnswered && now - sGwAnswerAt > pdMS_TO_TICKS(kGwSilentMs)) {
+            sGwAnswered = false;  // armed again by the gateway's first answer after the join
+            sStatus.rejoins++;
+            ESP_LOGW(kTag, "%s: the gateway has not answered for %d s: leaving and joining again", sStatus.ssid,
+                     kGwSilentMs / 1000);
+            esp_wifi_disconnect();  // STA_DISCONNECTED follows: the same network again at once
+        }
+        return;
+    }
+    if (sNetCount == 0) return;  // the access point alone, waiting to be set up
+    if (sOffSince == 0) {
+        sOffSince = now ? now : 1;
+        return;
+    }
+    if (now - sOffSince < pdMS_TO_TICKS(kOffRestartMs)) return;
+    wifi_sta_list_t clients;
+    if (sStatus.apOn && esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num > 0) return;  // set-up
+    if (Updater_Busy()) return;
+    ESP_LOGW(kTag, "on no network for %d min: restarting (this log is kept)", kOffRestartMs / 60000);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
+static void HealthTimerCb(TimerHandle_t timer)
+{
+    (void)timer;
+    xTaskNotify(sWorker, kNtfHealth, eSetBits);
 }
 
 static void Worker(void* arg)
@@ -246,17 +406,47 @@ static void Worker(void* arg)
     for (;;) {
         uint32_t bits = 0;
         xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+        if (bits & kNtfGotIp) WatchGateway();
+        if (bits & kNtfHealth) CheckHealth();
         if ((bits & (kNtfLost | kNtfFallback)) && !sStatus.staConnected) {
             if (bits & kNtfLost) {
                 ESP_LOGW(kTag, "%s gone for %d s: looking for the saved networks", sStatus.ssid,
                          kStaConnectTimeoutMs / 1000);
             }
             sCandPos = sCandCount;  // the next try builds a new list (a new scan unless one is fresh)
-            if (!sFallback) StartAccessPoint(true);
+            if (!sFallback) StartAccessPoint(true, "no saved network joined (trying again every 30 s)");
             xTimerStart(sRetryTimer, 0);  // (a try still under way restarts it when it fails)
         }
-        if ((bits & kNtfTry) && !sStatus.staConnected) TryNext();
+        if (bits & kNtfJoin) {
+            JoinNow();
+        } else if ((bits & kNtfTry) && !sStatus.staConnected) {
+            TryNext();
+        }
+        if ((bits & kNtfOpenAp) && !sStatus.apOn) StartAccessPoint(true, "opened on request");
+        if (bits & kNtfApCheck) CheckAccessPoint();
     }
+}
+
+static void ApTimerCb(TimerHandle_t timer)
+{
+    (void)timer;
+    xTaskNotify(sWorker, kNtfApCheck, eSetBits);
+}
+
+// Why a try failed, for the page: the reason codes the log gives.
+static void NoteFailure(uint8_t reason)
+{
+    const char* why;
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND: why = "not found (out of range, 5 GHz only, or another name)"; break;
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: why = "refused: check the password"; break;
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: why = "its security does not match the password given"; break;
+    default: why = "not joined"; break;
+    }
+    snprintf(sStatus.lastFail, sizeof(sStatus.lastFail), "%s: %s (reason %u)", sStatus.ssid, why, reason);
 }
 
 static void RetryTimerCb(TimerHandle_t timer)
@@ -281,9 +471,12 @@ static void OnEvent(void* arg, esp_event_base_t base, int32_t id, void* data)
         const uint8_t reason = ((const wifi_event_sta_disconnected_t*)data)->reason;
         const bool wasJoined = sStatus.staConnected;
         if (wasJoined) {
-            ESP_LOGW(kTag, "lost %s (reason %u)", sStatus.ssid, reason);
-        } else if (reason != lastReason) {
-            ESP_LOGW(kTag, "%s: not joined (reason %u)", sStatus.ssid, reason);
+            sStatus.drops++;
+            ESP_LOGW(kTag, "lost %s (reason %u; %d dBm %d s before; up %lld s)", sStatus.ssid, reason, sLastRssi,
+                     kHealthMs / 1000, esp_timer_get_time() / 1000000);
+        } else {
+            if (reason != lastReason) ESP_LOGW(kTag, "%s: not joined (reason %u)", sStatus.ssid, reason);
+            NoteFailure(reason);
         }
         lastReason = reason;
         sStatus.staConnected = false;
@@ -302,7 +495,10 @@ static void OnEvent(void* arg, esp_event_base_t base, int32_t id, void* data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t* e = (const ip_event_got_ip_t*)data;
         snprintf(sStatus.staIp, sizeof(sStatus.staIp), IPSTR, IP2STR(&e->ip_info.ip));
+        sGateway = e->ip_info.gw.addr;
+        xTaskNotify(sWorker, kNtfGotIp, eSetBits);
         sStatus.staConnected = true;
+        sStatus.lastFail[0] = '\0';
         xTimerStop(sLostTimer, 0);
         xTimerStop(sRetryTimer, 0);
         sCandPos = sCandCount;  // the next search builds a new list
@@ -313,6 +509,8 @@ static void OnEvent(void* arg, esp_event_base_t base, int32_t id, void* data)
         if (xTimerIsTimerActive(sLostTimer)) xTimerReset(sLostTimer, 0);  // the address: 15 s more
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
         ESP_LOGI(kTag, "a client joined the access point");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
+        ESP_LOGI(kTag, "a client left the access point");
     }
 }
 
@@ -339,12 +537,16 @@ esp_err_t Wifi_Start(void)
     sEvents = xEventGroupCreate();
     sRetryTimer = xTimerCreate("wifi_retry", pdMS_TO_TICKS(kFallbackRetryMs), pdFALSE, NULL, RetryTimerCb);
     sLostTimer = xTimerCreate("wifi_lost", pdMS_TO_TICKS(kStaConnectTimeoutMs), pdFALSE, NULL, LostTimerCb);
+    sApTimer = xTimerCreate("wifi_ap", pdMS_TO_TICKS(kApCheckMs), pdTRUE, NULL, ApTimerCb);
     xTaskCreate(Worker, "wifi", 4096, NULL, 4, &sWorker);
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     spSta = esp_netif_create_default_wifi_sta();
-    esp_netif_create_default_wifi_ap();
+    esp_netif_t* ap = esp_netif_create_default_wifi_ap();
+    esp_netif_ip_info_t apIp = {0};
+    esp_netif_get_ip_info(ap, &apIp);
+    sApIp = apIp.ip.addr;
     esp_netif_set_hostname(spSta, sStatus.hostname);
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -369,11 +571,62 @@ esp_err_t Wifi_Start(void)
             for (int i = 0; i < 100 && !sStatus.apOn && !sStatus.staConnected; i++) vTaskDelay(pdMS_TO_TICKS(20));
         }
     } else {
-        StartAccessPoint(false);
+        StartAccessPoint(false, "no network saved");
     }
     esp_wifi_set_ps(WIFI_PS_NONE);  // the bridge's latency over the radio's power
+    if (sTxDbm) {
+        esp_wifi_set_max_tx_power((int8_t)(sTxDbm * 4));
+        ESP_LOGI(kTag, "transmit power: at most %d dBm (saved)", sTxDbm);
+    }
     StartMdns();
+    sHealthTimer = xTimerCreate("wifi_health", pdMS_TO_TICKS(kHealthMs), pdTRUE, NULL, HealthTimerCb);
+    xTimerStart(sHealthTimer, 0);
     return ESP_OK;
+}
+
+esp_err_t Wifi_SetTxPower(int dbm)
+{
+    if (dbm != 0 && (dbm < kTxDbmMin || dbm > kTxDbmMax)) return ESP_ERR_INVALID_ARG;
+    if (!sList) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = esp_wifi_set_max_tx_power((int8_t)((dbm ? dbm : CONFIG_ESP_PHY_MAX_WIFI_TX_POWER) * 4));
+    if (err != ESP_OK) return err;
+    xSemaphoreTake(sList, portMAX_DELAY);
+    sTxDbm = dbm;
+    nvs_handle_t h;
+    err = nvs_open(kNvsSpace, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = dbm ? nvs_set_u8(h, "txdbm", (uint8_t)dbm) : nvs_erase_key(h, "txdbm");
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;  // erasing a limit that was never saved
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    xSemaphoreGive(sList);
+    if (dbm) {
+        ESP_LOGI(kTag, "transmit power: at most %d dBm (saved)", dbm);
+    } else {
+        ESP_LOGI(kTag, "transmit power: the radio's default (%d dBm)", CONFIG_ESP_PHY_MAX_WIFI_TX_POWER);
+    }
+    return err;
+}
+
+bool Wifi_ApOn(void)
+{
+    return sStatus.apOn;
+}
+
+uint32_t Wifi_ApIp(void)
+{
+    return sApIp;
+}
+
+void Wifi_JoinNow(void)
+{
+    if (sWorker) xTaskNotify(sWorker, kNtfJoin, eSetBits);
+}
+
+void Wifi_OpenAp(void)
+{
+    if (sWorker) xTaskNotify(sWorker, kNtfOpenAp, eSetBits);
 }
 
 WifiStatus Wifi_Status(void)
@@ -386,7 +639,13 @@ WifiStatus Wifi_Status(void)
         xSemaphoreGive(sList);
     }
     wifi_ap_record_t ap;
-    s.rssi = (s.staConnected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+    const bool on = s.staConnected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    s.rssi = on ? ap.rssi : 0;
+    s.channel = on ? ap.primary : 0;
+    if (on) FormatBssid(s.bssid, ap.bssid); else s.bssid[0] = 0;
+    int8_t q = 0;
+    s.txDbm = esp_wifi_get_max_tx_power(&q) == ESP_OK ? q / 4 : 0;
+    s.txSaved = sTxDbm;
     return s;
 }
 
@@ -432,10 +691,17 @@ esp_err_t Wifi_Save(const char* ssid, const char* pass, const char* hostname)
         if (err == ESP_OK) err = nvs_commit(h);
         nvs_close(h);
     }
+    const bool newHost = err == ESP_OK && hostname && strcmp(hostname, sStatus.hostname) != 0;
+    if (newHost) strlcpy(sStatus.hostname, hostname, sizeof(sStatus.hostname));
     const int count = sNetCount;
     xSemaphoreGive(sList);
     if (ssid) ESP_LOGI(kTag, "saved network \"%s\" (%d saved)", ssid, count);
-    if (hostname) ESP_LOGI(kTag, "saved hostname \"%s\" (used after a restart)", hostname);
+    if (newHost) {
+        mdns_hostname_set(hostname);
+        if (spSta) esp_netif_set_hostname(spSta, hostname);  // the router learns it at the next lease
+        ESP_LOGI(kTag, "hostname \"%s\": %s.local now, the access point's name when it next opens", hostname,
+                 hostname);
+    }
     return err;
 }
 
@@ -488,6 +754,7 @@ int Wifi_Scan(WifiNetwork* out, int max)
     const int count = n < max ? n : max;
     for (int i = 0; i < count; i++) {
         strlcpy(out[i].ssid, (const char*)sRecs[i].ssid, sizeof(out[i].ssid));
+        FormatBssid(out[i].bssid, sRecs[i].bssid);
         out[i].channel = sRecs[i].primary;
         out[i].rssi = sRecs[i].rssi;
         out[i].auth = AuthText(sRecs[i].authmode);

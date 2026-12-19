@@ -10,6 +10,139 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/):
 
 ---
 
+## [2026-12-19] - v0.6.3
+
+**A download that breaks off goes on from where it stopped.** On a network that drops the module
+under load, v0.6.1 rejoins by itself, but a 31 MB download still started over each time and never
+finished. Now a 31.3 MB file came through two rejoins in 283 s, with its SHA-256 matching the
+card's.
+
+### Added
+- **Downloads from a byte on:** `GET /api/teensy/sd/file?h=H&from=B`, or `Range: bytes=B-` (answered
+  with 206 and `Content-Range`), so `curl -C -` works too. Every download sends `X-From` (where it
+  starts) and `Accept-Ranges: bytes`. MTP_Teensy's GetPartialObject sends the wrong bytes for an
+  offset above 0 (its loop runs from the offset up to the byte count, upstream as of 2024-09), so
+  the module reads the file from the start at full USB speed and drops the first B bytes: about 1 s
+  per MB before the rest flows.
+- **`link.py` goes on after a break.** It keeps the `.part` file and its running SHA-256, waits up to
+  3 minutes for the module to take connections again (a rejoin takes 30-40 s), and asks for the
+  rest, up to 30 times while each try brings bytes. If the module restarted meanwhile, it opens the
+  card again and finds the file by name and size. Old firmware, which starts from byte 0, is caught
+  by `X-From`, and the file starts over.
+- **The access point's address.** `link.py status`, the page and `/api/status` (`wifi.bssid`,
+  `wifi.ch`) name the access point the module is on and its channel. `wifi --scan` and
+  `/api/wifi/scan` list each access point's address. On a network with repeaters, this tells which
+  one the module is on.
+
+### Changed
+- The download log line says where a download started ("from byte B") and counts the bytes sent to
+  the client, not those read over USB.
+
+---
+
+## [2026-12-19] - v0.6.2
+
+**A crash reports itself over Wi-Fi.** v0.6.1 kept the log across a crash, but the crash's own
+report (the reason and the backtrace) went only to the UART, which a module on a robot rarely has
+plugged in. On the DevKitC clone, one crash came right after a rejoin while a download ran, and
+there was nothing to decode.
+
+### Added
+- **The crash report in the next start's log.** `LinkLog.c` wraps the panic handler
+  (`-Wl,--wrap=esp_panic_handler`, `src/CMakeLists.txt`). Before the usual report, it keeps the
+  following in RAM that start-up doesn't clear:
+  - the reason (and abort()'s details, such as `task_wdt`);
+  - the task running on each core;
+  - EXCCAUSE and EXCVADDR;
+  - a 12-deep backtrace.
+
+  The next start logs two `crash:` lines. `addr2line -pfiaC -e .pio/build/<env>/firmware.elf
+  <addresses>` names the functions, from the same build, so keep its ELF. A deliberate crash
+  decoded to the line that called `abort()`.
+- **`POST /api/restart?crash=1`** restarts through a crash, to test the report.
+
+---
+
+## [2026-12-19] - v0.6.1
+
+**A module that drops off Wi-Fi comes back, and says why.** A second ESP32-S3-DevKitC clone left the
+network partway through big downloads (31 MB logs), then stayed off until it was powered off and
+on, which also erased its log. The first clone, on the same network, had run downloads like these
+at 620-940 KB/s.
+
+### Added
+- **The gateway is pinged every 5 s while joined.** Once it has answered, 30 s with no answer means
+  the network dropped the module without telling it (the radio still hears the beacons): the
+  module leaves and joins again. `wifi.rejoins` in `/api/status` counts these.
+- **Off every network for 5 minutes, the module restarts**, unless a phone is on its access point
+  or a flash is running.
+- **The log survives a restart.** The ring sits in RAM that start-up doesn't clear. After a
+  restart, crash, watchdog or brownout, `/api/log` still shows the lines that led up to it, then a
+  line saying what restarted the module. A power-on starts it empty.
+- **What started the module**: `link.reset` in `/api/status` (power-on, restart, crash, task
+  watchdog, brownout, ...), the first log line, and `link.py status`.
+- **A lost network logs its reason**, with the signal 5 s before and the uptime.
+  `wifi.drops` counts losses since start-up.
+- **A Wi-Fi speed test**: `GET /api/wifi/speed?kb=N`, `link.py speed [--mb N] [--psram]`. The module
+  sends a pattern from RAM, or from the download buffer in PSRAM, with no USB or card involved. A
+  download that is slow here too is slow on the radio.
+- **A transmit power limit**: `POST /api/wifi/txpower` (`dbm=2..20`, 0 for the default 20), `link.py
+  wifi --txpower N`. It is saved and applies at once. `wifi.txDbm` and `wifi.txSaved` are in the
+  status. A lower limit can steady a board whose supply sags when it transmits.
+
+### Changed
+- **A task that holds a core for 5 s now restarts the module** (`CONFIG_ESP_TASK_WDT_PANIC`). Before,
+  it only printed a warning on the UART, and a hung module stayed off the network.
+- **`link.py` resolves a `.local` name in 70 ms, not 3-7 s.** Asked for any address, Windows also
+  waits for an IPv6 one, which the module never gives. `link.py` now asks for IPv4 alone, once, and
+  uses that address for every request and the bridge. A hostname is now as quick as an IP, and
+  `TEENSYLINK_HOST` no longer needs to be one.
+
+---
+
+## [2026-12-17] - v0.6.0
+
+**Set up from a phone.** Plugged into a unit, the module could already be set up from its access
+point's page at http://192.168.4.1/, but you had to know the address, type the network's name,
+and the page was lost when Save restarted the module onto the network. Every module's access point
+was also called the same.
+
+### Added
+- **The page opens by itself** when a phone, tablet or laptop joins the access point.
+  `CaptiveDns.c` answers every DNS name with the access point's address while it is up (the
+  access point's DHCP already names the module as DNS server), and any page the module doesn't
+  have, asked on 192.168.4.1, redirects there (`WebApi.c`'s 404 handler): the phone's "am I
+  online?" check (`/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`) lands on the page.
+  Asked on the network's address, an unknown page is still a 404.
+- **Scan on the page** (`GET /api/wifi/scan`, `link.py wifi --scan`): the networks the module
+  hears, strongest first, one tap to pick.
+- **Open the access point on request**, beside the network: a page button, `POST /api/wifi/ap`,
+  the console's `ap`, `link.py wifi --ap`.
+- **`wifi.apSsid` and `wifi.lastFail`** in `/api/status`: the access point's name, and why the last
+  try failed in words (not found, check the password, security does not match), also shown by the
+  console's `status` and `link.py status`.
+
+### Changed
+- **The access point is named after the hostname** (`teensylink` by default, `LINK_HOSTNAME_DEFAULT`
+  in `LinkLocal.h`, or the page or console's hostname), taken when it opens. `LINK_AP_SSID` is gone.
+- **A network saved while on none is joined at once, with no restart** (`Wifi_JoinNow`), the access
+  point kept up, so the page shows where the module went (`http://<hostname>.local/` and its
+  address) or why it failed. The console's `wifi` does the same.
+- **A new hostname applies at once** to mDNS and DHCP, with no restart; the access point takes it
+  the next time it opens.
+- **The access point closes when unused**: once the module is on a network, 2 min
+  (`kApIdleCloseMs`) after its last client leaves. Before, an access point opened because no saved
+  network was in range stayed up after the module found one, until a restart.
+- **On a network, the access point takes its channel** instead of asking for channel 6.
+- **The page's title and heading are the hostname**, and opened from the access point it puts the
+  Wi-Fi set-up first.
+
+### Security
+- **The log no longer shows the access point's password.** Every start of the access point logged
+  it, and the page shows the log to anyone on the network.
+
+---
+
 ## [2026-12-12] - v0.5.1
 
 **Downloads arrive whole.** On an ESP32-S3-DevKitC N16R8 clone, a 12 MB log failed three times

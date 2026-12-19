@@ -9,9 +9,12 @@ TCP, and reach its SD card through MTP. Python 3.8 or later, standard library on
     py tools/link.py info firmware.hex                    size, CRC, blocks (computed here)
     py tools/link.py term                                 the USB serial as a terminal (Ctrl-] quits)
     py tools/link.py rate --seconds 10                    Teensy -> PC throughput
+    py tools/link.py speed [--mb 30] [--psram]            Wi-Fi alone: the module sends, timed here
+    py tools/link.py wifi --txpower 13                    limit the transmit power (saved; 0: default)
     py tools/link.py log | ota firmware.bin                the module itself
     py tools/link.py wifi --ssid S --password P            add a network (up to 5 are kept)
     py tools/link.py wifi --list | wifi --forget S         the saved networks
+    py tools/link.py wifi --scan | wifi --ap               the networks it hears; open its access point
     py tools/link.py ls [--dir /data]                     list the SD card
     py tools/link.py fetch [--new] ["*.csv"]              download files
     py tools/link.py put settings.ini [--dir /]           copy files onto the card
@@ -102,10 +105,26 @@ def parse_hex(path):
 
 # ---- HTTP ----
 
+def resolve(host):
+    """host's IPv4 address, looked up once. Asked for any address, Windows also waits for an IPv6
+    one, which the module never gives: 2.7-7.3 s for a .local name, against none for IPv4 alone.
+    An address, or a name that does not resolve, comes back as it is."""
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+        return host
+    except OSError:
+        pass
+    try:
+        return socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError:
+        return host
+
+
 class Link:
     def __init__(self, host):
         self.host = host
-        self.base = f"http://{host}"
+        self.addr = resolve(host)  # every request and the bridge go here
+        self.base = f"http://{self.addr}"
 
     def post(self, path, body=b"", timeout=30):
         req = urllib.request.Request(self.base + path, data=body, method="POST")
@@ -186,10 +205,19 @@ def wait_for_job(link):
 def cmd_status(link, args):
     s = link.status()
     w, t, b, u = s["wifi"], s["teensy"], s["bridge"], s["updater"]
-    print(f"TeensyLink {s['link']['version']}, up {s['link']['uptimeS']} s, {w['hostname']}.local")
-    net = f"on {w['ssid']} as {w['ip']} ({w['rssi']} dBm)" if w["connected"] else \
+    started = f", started by {s['link']['reset']}" if s["link"].get("reset") else ""
+    print(f"TeensyLink {s['link']['version']}, up {s['link']['uptimeS']} s{started}, {w['hostname']}.local")
+    via = f", access point {w['bssid']} on channel {w['ch']}" if w.get("bssid") else ""
+    net = f"on {w['ssid']} as {w['ip']} ({w['rssi']} dBm{via})" if w["connected"] else \
         (f"not on {w['ssid']}" if w["ssid"] else "no network saved")
-    print(f"Wi-Fi:   {net}{', access point on' if w['ap'] else ''}")
+    ap = (f", access point {w['apSsid']} on" if w.get("apSsid") else ", access point on") if w["ap"] else ""
+    print(f"Wi-Fi:   {net}{ap}")
+    if "txDbm" in w:
+        limit = "saved" if w["txSaved"] else "the default"
+        print(f"         transmit at most {w['txDbm']} dBm ({limit}); {w['drops']} drops since start-up"
+              + (f", {w['rejoins']} of them for a silent gateway" if w["rejoins"] else ""))
+    if not w["connected"] and w.get("lastFail"):
+        print(f"         {w['lastFail']}")
     if "saved" in w:
         print(f"Saved:   {', '.join(w['saved']) or 'none'}")
     print(f"Teensy:  {t['state']}" + (f" (PID {t['pid']})" if t["pid"] != "0000" else ""))
@@ -273,6 +301,23 @@ def cmd_ota(link, args):
 
 
 def cmd_wifi(link, args):
+    if args.scan:
+        r = link.get_json("/api/wifi/scan")
+        if not r.get("ok"):
+            print(r.get("message"))
+            return 1
+        seen = set()
+        for n in r["networks"]:  # strongest first: one line per name
+            if n["ssid"] in seen:
+                continue
+            seen.add(n["ssid"])
+            print(f"{n['rssi']:5d} dBm  ch {n['ch']:2d}  {n.get('bssid', ''):17}  {n['auth']:<16} "
+                  f"{n['ssid'] or '(hidden)'}")
+        return 0
+    if args.ap:
+        r = link.post("/api/wifi/ap")
+        print(r.get("message"))
+        return 0 if r.get("ok") else 1
     if args.list:
         w = link.status()["wifi"]
         if "saved" not in w:
@@ -286,8 +331,13 @@ def cmd_wifi(link, args):
         r = link.post("/api/wifi/forget", urllib.parse.urlencode({"ssid": args.forget}).encode())
         print(r.get("message"))
         return 0 if r.get("ok") else 1
+    if args.txpower is not None:
+        r = link.post("/api/wifi/txpower", urllib.parse.urlencode({"dbm": args.txpower}).encode())
+        print(r.get("message"))
+        return 0 if r.get("ok") else 1
     if not args.ssid and not args.hostname:
-        print("wifi: give --ssid (and --password), --hostname, --list or --forget", file=sys.stderr)
+        print("wifi: give --ssid (and --password), --hostname, --list, --forget, --scan, --ap or --txpower",
+              file=sys.stderr)
         return 2
     form = {"ssid": args.ssid or "", "pass": args.password or ""}
     if args.hostname:
@@ -295,6 +345,39 @@ def cmd_wifi(link, args):
     r = link.post("/api/wifi", urllib.parse.urlencode(form).encode())
     print(r.get("message"))
     return 0 if r.get("ok") else 1
+
+
+def cmd_speed(link, args):
+    """The module sends args.mb MB from RAM (or PSRAM): KB/s each second, the slowest second, the total.
+    A download that is slow here too is slow on the radio, not on USB or the card."""
+    kb = max(1, int(args.mb * 1024))
+    url = f"{link.base}/api/wifi/speed?kb={kb}" + ("&psram=1" if args.psram else "")
+    total = kb * 1024
+    got = 0
+    t0 = time.time()
+    last_t, last_got = t0, 0
+    rates = []
+    err = None
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+                now = time.time()
+                if now - last_t >= 1.0:
+                    rate = (got - last_got) / 1e3 / (now - last_t)
+                    rates.append(rate)
+                    print(f"  {now - t0:6.1f} s  {got / 1e6:7.2f} MB  {rate:6.0f} KB/s", flush=True)
+                    last_t, last_got = now, got
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
+        err = type(e).__name__
+    dt = time.time() - t0
+    slowest = f", slowest second {min(rates):.0f} KB/s" if rates else ""
+    print(f"{'from PSRAM' if args.psram else 'from RAM'}: {got / 1e6:.2f} of {total / 1e6:.2f} MB in {dt:.1f} s, "
+          f"{got / 1e3 / max(dt, 1e-3):.0f} KB/s{slowest}" + (f"; ended short ({err})" if err or got != total else ""))
+    return 0 if got == total else 1
 
 
 def cmd_restart_esp(link, args):
@@ -311,7 +394,7 @@ def connect(host):
 
 
 def cmd_term(link, args):
-    s = connect(link.host)
+    s = connect(link.addr)
     s.settimeout(None)
     if os.name == "nt":
         os.system("")  # VT100 sequences in the Windows console
@@ -357,7 +440,7 @@ def cmd_term(link, args):
 
 
 def cmd_rate(link, args):
-    s = connect(link.host)
+    s = connect(link.addr)
     s.settimeout(0.5)
     if args.send:
         s.sendall(args.send.encode())
@@ -558,24 +641,65 @@ def cmd_ls(link, args):
     return 0
 
 
-def download(link, entry, dest, verify=True):
-    """Writes one file to dest/<name> (through a .part file). With verify, the module then reads the
-    file over USB again into its own RAM, and its SHA-256 must match what arrived: a download passes
-    through the module's PSRAM, where nothing checks it (an 80 MHz clone set bits in 2 of 2 copies
-    of a 12 MB log). Returns bytes per second."""
-    path = os.path.join(dest, entry["name"])
-    part = path + ".part"
-    total = entry["size"]
-    t0 = time.time()
-    got = 0
-    sha = hashlib.sha256()
+class Broken(Exception):
+    """A download that stopped partway: it can go on from where it stopped."""
+
+
+def module_reachable(link, wait_s):
+    """True once the module takes a TCP connection on port 80 (a busy server still does), within
+    wait_s: after a Wi-Fi stall it may be rejoining (~30-40 s) or restarting."""
+    end = time.time() + wait_s
+    while True:
+        try:
+            socket.create_connection((link.addr, 80), timeout=3).close()
+            return True
+        except OSError:
+            if time.time() >= end:
+                return False
+            time.sleep(3)
+
+
+def reopen_card(link, entry):
+    """After the module restarted, its MTP session is gone: open the card again and find the file
+    (its handle may differ). False if the card won't open or the file isn't there any more."""
     try:
-        with urllib.request.urlopen(f"{link.base}/api/teensy/sd/file?h={entry['h']}", timeout=30) as r, \
-                open(part, "wb") as f:
+        with urllib.request.urlopen(urllib.request.Request(link.base + "/api/teensy/sd/open", data=b"",
+                                                           method="POST"), timeout=40) as r:
+            if not json.loads(r.read()).get("ok"):
+                return False
+        with urllib.request.urlopen(link.base + "/api/teensy/sd/list", timeout=120) as r:
+            entries = json.loads(r.read()).get("entries", [])
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, ValueError, http.client.HTTPException):
+        return False
+    for e in entries:
+        if not e["dir"] and e["name"] == entry["name"] and e["size"] == entry["size"]:
+            entry["h"] = e["h"]
+            return True
+    return False
+
+
+def receive(link, entry, f, sha, got, t0):
+    """One request for the file from byte got on; appends to f and sha. Returns the new byte count
+    when the module ends the file properly; raises Broken (with .got) when it stops short, ValueError
+    when it refuses (.code, .why)."""
+    total = entry["size"]
+    url = f"{link.base}/api/teensy/sd/file?h={entry['h']}" + (f"&from={got}" if got else "")
+    # Before its first byte the module may finish reading a broken download off USB, then reads
+    # this one up to got: ~1 MB/s for both
+    first_byte_s = 30 + (total / 500e3 if got else 0)
+    try:
+        with urllib.request.urlopen(url, timeout=first_byte_s) as r:
+            if int(r.headers.get("X-From") or 0) != got:
+                raise ValueError(f"{entry['name']}: the module sent the file from the start, not from "
+                                 f"byte {got} (TeensyLink 0.6.3 or later goes on from where it stopped)")
+            try:
+                r.fp.raw._sock.settimeout(30)  # then a stall of 30 s counts as broken
+            except AttributeError:
+                pass
             while True:
                 chunk = r.read(65536)
                 if not chunk:
-                    break
+                    return got
                 f.write(chunk)
                 sha.update(chunk)
                 got += len(chunk)
@@ -584,26 +708,77 @@ def download(link, entry, dest, verify=True):
                 print(f"  {entry['name']:<16} {pct:5.1f} %  {human(got):>9}  {got / 1e3 / max(dt, 1e-3):6.0f} KB/s",
                       end="\r", flush=True)
     except urllib.error.HTTPError as e:  # refused before any data: the module says why
-        print()
-        if os.path.exists(part):
-            os.remove(part)
         try:
             why = json.loads(e.read()).get("message", "")
         except (ValueError, OSError):
             why = ""
-        raise ValueError(f"{entry['name']}: refused, HTTP {e.code}" + (f": {why}" if why else "")) from None
+        err = ValueError(f"{entry['name']}: refused, HTTP {e.code}" + (f": {why}" if why else ""))
+        err.code, err.why = e.code, why
+        raise err from None
     except (urllib.error.URLError, socket.timeout, ConnectionError, OSError, http.client.HTTPException) as e:
         # The module ends a download without its last chunk when data was lost on the way
+        err = Broken(f"{type(e).__name__}")
+        err.got = got
+        raise err from None
+
+
+def download(link, entry, dest, verify=True, resumes=30):
+    """Writes one file to dest/<name> (through a .part file). A download that stops partway (a
+    Wi-Fi stall, the module rejoining or restarting) goes on from where it stopped, up to `resumes`
+    times, while each try brings bytes: the module reads the file over USB again and drops what
+    arrived already (~1 s per MB before the rest flows).
+
+    With verify, the module then reads the file over USB again into its own RAM, and its SHA-256
+    must match what arrived: a download passes through the module's PSRAM, where nothing checks it
+    (an 80 MHz clone set bits in 2 of 2 copies of a 12 MB log). Returns bytes per second."""
+    path = os.path.join(dest, entry["name"])
+    part = path + ".part"
+    total = entry["size"]
+    t0 = time.time()
+    got = 0
+    sha = hashlib.sha256()
+    resumed = idle = 0
+    try:
+        with open(part, "wb") as f:
+            while True:
+                before = got
+                try:
+                    got = receive(link, entry, f, sha, got, t0)
+                    break
+                except Broken as e:
+                    got = e.got
+                    idle = 0 if got > before else idle + 1
+                    print()
+                    if resumed >= resumes or idle >= 3:
+                        raise ValueError(f"{entry['name']}: ended short after {human(got)} ({e}), "
+                                         f"{resumed} times resumed; `link.py log` says why") from None
+                    resumed += 1
+                    print(f"  {entry['name']:<16} stopped at {human(got)} ({e}): going on from there "
+                          f"(resume {resumed})", flush=True)
+                    if not module_reachable(link, 180):
+                        raise ValueError(f"{entry['name']}: stopped at {human(got)} and the module "
+                                         "did not come back in 3 minutes") from None
+                except ValueError as e:
+                    # A module that restarted meanwhile has closed the card: open it again
+                    if got and getattr(e, "code", 0) == 400 and "not open" in getattr(e, "why", ""):
+                        print(f"\n  {entry['name']:<16} the module restarted: opening the card again",
+                              flush=True)
+                        resumed += 1
+                        if resumed <= resumes and reopen_card(link, entry):
+                            continue
+                    raise
+    except ValueError:
         print()
         if os.path.exists(part):
             os.remove(part)
-        raise ValueError(f"{entry['name']}: ended short after {human(got)} "
-                         f"({type(e).__name__}); `link.py log` says why") from None
+        raise
     dt = time.time() - t0
     print()
     if got != total:
         os.remove(part)
         raise ValueError(f"{entry['name']}: {got} bytes arrived, the card says {total}")
+    if resumed:
+        print(f"  {entry['name']:<16} complete after {resumed} resume{'s' if resumed > 1 else ''}")
     if verify:
         t1 = time.time()
         print(f"  {entry['name']:<16} checking: the module reads it again over USB...", end="\r", flush=True)
@@ -790,10 +965,19 @@ def build_parser():
     sp = sub.add_parser("wifi", help="add a Wi-Fi network (the others stay saved), list or forget them")
     sp.add_argument("--ssid", help="add this network, or change its password")
     sp.add_argument("--password")
-    sp.add_argument("--hostname", help="a new hostname (the module restarts)")
+    sp.add_argument("--hostname", help="a new hostname: <name>.local at once, the access point's name when it next opens")
     sp.add_argument("--list", action="store_true", help="the saved networks")
     sp.add_argument("--forget", metavar="SSID", help="forget a saved network")
+    sp.add_argument("--scan", action="store_true", help="the 2.4 GHz networks the module hears")
+    sp.add_argument("--ap", action="store_true", help="open the access point beside the network")
+    sp.add_argument("--txpower", type=int, metavar="DBM",
+                    help="limit the transmit power, 2-20 dBm, saved (0: the default, 20)")
     sp.set_defaults(fn=cmd_wifi)
+
+    sp = sub.add_parser("speed", help="Wi-Fi alone: the module sends a pattern, timed here (no USB, no card)")
+    sp.add_argument("--mb", type=float, default=10, help="how much (default 10 MB)")
+    sp.add_argument("--psram", action="store_true", help="send from the download buffer in PSRAM, as a download does")
+    sp.set_defaults(fn=cmd_speed)
 
     sub.add_parser("reboot-link", help="restart the module").set_defaults(fn=cmd_restart_esp)
 

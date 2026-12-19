@@ -73,13 +73,14 @@ static void PrintStatus(void)
         printf("Wi-Fi: joined %s as %s (%s.local), %d dBm\r\n", w.ssid, w.staIp, w.hostname, w.rssi);
     } else if (w.savedCount > 0) {
         printf("Wi-Fi: not joined (last tried %s)\r\n", w.ssid);
+        if (w.lastFail[0]) printf("  %s\r\n", w.lastFail);
     } else {
         printf("Wi-Fi: no network saved\r\n");
     }
     printf("Saved networks (%d of %d):", w.savedCount, kWifiMaxNetworks);
     for (int i = 0; i < w.savedCount; i++) printf("%s \"%s\"", i ? "," : "", w.saved[i]);
     Put("\r\n");
-    if (w.apOn) printf("Access point: %s, http://192.168.4.1/\r\n", LINK_AP_SSID);
+    if (w.apOn) printf("Access point: %s, http://192.168.4.1/\r\n", w.apSsid);
     printf("Teensy: %s\r\n", Usb_StateText(Usb_State()));
     fflush(stdout);
 }
@@ -123,16 +124,30 @@ static void SetupWifi(const char* ssidArg)
             "letters, digits and '-'.\r\n");
         return;
     }
-    const bool hostChanged = host[0] && strcmp(host, before.hostname) != 0;
-    if (before.staConnected && !hostChanged) {
+    if (host[0] && strcmp(host, before.hostname) != 0) {
+        printf("Hostname %s: %s.local now; the access point takes the name when it next opens.\r\n", host, host);
+    }
+    if (before.staConnected) {
         printf("Saved (%d networks). Staying on %s; the module joins the strongest saved network it hears "
                "when it starts or loses this one.\r\n", Wifi_Status().savedCount, before.ssid);
-        fflush(stdout);
-        return;
+    } else {
+        printf("Saved. Joining %s (the log shows the result; status too).\r\n", ssid);
+        Wifi_JoinNow();
     }
-    Put("Saved. Restarting to join...\r\n");
-    vTaskDelay(pdMS_TO_TICKS(300));
-    esp_restart();
+    fflush(stdout);
+}
+
+static void OpenAp(void)
+{
+    const WifiStatus w = Wifi_Status();
+    if (w.apOn) {
+        printf("The access point %s is up: http://192.168.4.1/\r\n", w.apSsid);
+    } else {
+        printf("Opening the access point %s (http://192.168.4.1/). On a network it closes %d min after its "
+               "last client leaves.\r\n", w.hostname, kApIdleCloseMs / 60000);
+        Wifi_OpenAp();
+    }
+    fflush(stdout);
 }
 
 static void Networks(void)
@@ -190,8 +205,8 @@ static void Scan(void)
     }
     printf("%d networks (hidden ones show as \"\"):\r\n", n);
     for (int i = 0; i < n; i++) {
-        printf("  %4d dBm  ch %2d  %-15s  \"%s\"\r\n", nets[i].rssi, nets[i].channel, nets[i].auth,
-               nets[i].ssid);
+        printf("  %4d dBm  ch %2d  %s  %-15s  \"%s\"\r\n", nets[i].rssi, nets[i].channel, nets[i].bssid,
+               nets[i].auth, nets[i].ssid);
     }
     fflush(stdout);
 }
@@ -203,6 +218,7 @@ static void Help(void)
         "  wifi [ssid]   save a network (asks for the password); the others stay saved\r\n"
         "  networks      the saved networks (up to 5; it joins the strongest it hears)\r\n"
         "  forget [ssid] forget a saved network\r\n"
+        "  ap            open the access point (named after the hostname) beside the network\r\n"
         "  status        Wi-Fi and the Teensy\r\n"
         "  restart       restart the module\r\n");
 }
@@ -231,6 +247,8 @@ static void ConsoleTask(void* arg)
             PrintStatus();
         } else if (strcmp(line, "scan") == 0) {
             Scan();
+        } else if (strcmp(line, "ap") == 0) {
+            OpenAp();
         } else if (strcmp(line, "restart") == 0) {
             Put("Restarting...\r\n");
             vTaskDelay(pdMS_TO_TICKS(100));

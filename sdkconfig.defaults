@@ -42,3 +42,7 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_40M=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+
+# A task that holds a core for 5 s restarts the module instead of leaving it hung off the network;
+# the log survives the restart (LinkLog) and the page shows "task watchdog" as the reset.
+CONFIG_ESP_TASK_WDT_PANIC=y

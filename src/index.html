@@ -21,10 +21,17 @@
   pre { font: 12px/1.35 ui-monospace, monospace; max-height: 260px; overflow: auto; padding: 8px;
         border: 1px solid var(--line); white-space: pre-wrap; }
   label { margin-right: 12px; }
+  #scanlist button { display: block; width: 100%; max-width: 30em; text-align: left; margin: 3px 0; padding: 7px 10px; }
+  .note { padding: 6px 10px; border-left: 3px solid var(--ok); margin: 6px 0; }
+  .note.bad { border-color: var(--bad); }
+  @media (max-width: 560px) {
+    input[type=text], input[type=password] { width: 100%; box-sizing: border-box; margin: 3px 0; padding: 6px; }
+    input[type=submit], button { padding: 7px 12px; }
+  }
 </style>
 </head>
 <body>
-<h1>TeensyLink</h1>
+<h1 id="name">TeensyLink</h1>
 <div class="dim" id="sub">connecting…</div>
 
 <section>
@@ -72,18 +79,26 @@
 <div id="sdlist" style="max-height: 320px; overflow: auto"></div>
 </section>
 
-<section>
+<section id="wifisec">
 <h2>Wi-Fi</h2>
+<p id="setup" hidden>Pick the network this unit should join and give its password. The hostname
+  names the unit: <i>hostname</i>.local on the network, and this access point.</p>
 <div id="wifi"></div>
+<div id="wifijoin"></div>
+<p><button onclick="scan()">Scan</button> <span class="dim" id="scanstate"></span></p>
+<div id="scanlist"></div>
+<form method="post" action="/api/wifi" onsubmit="return wifiSave(event)">
+  <p><input type="text" name="ssid" id="ssid" placeholder="network (SSID)" autocapitalize="none" autocorrect="off" spellcheck="false">
+     <input type="password" name="pass" id="pass" placeholder="password">
+     <input type="text" name="host" id="host" placeholder="hostname" autocapitalize="none" autocorrect="off" spellcheck="false">
+     <input type="submit" value="Save and join"></p>
+</form>
 <p class="dim">Saved networks (up to 5): it joins the strongest one it hears when it starts or loses
   the one it is on.</p>
 <div id="wifisaved"></div>
-<form method="post" action="/api/wifi" onsubmit="return wifiSave(event)">
-  <p><input type="text" name="ssid" placeholder="network (SSID)">
-     <input type="password" name="pass" placeholder="password">
-     <input type="text" name="host" placeholder="hostname (blank keeps it)">
-     <input type="submit" value="Save"></p>
-</form>
+<p id="aprow" hidden><button onclick="openAp()">Open the access point</button>
+  <span class="dim">for setting up from a phone: named after the hostname, beside the network; it closes
+  2 min after its last client leaves.</span></p>
 </section>
 
 <section>
@@ -125,11 +140,85 @@ async function ota() {
   await post('/api/ota', f);
 }
 
+// Opened on the access point (a phone that just joined it): the Wi-Fi set-up first.
+const onAp = location.hostname === '192.168.4.1';
+let joining = null;   // {ssid, since}: a network saved from here, until it is joined
+let lastWifi = null;  // the last status' wifi part
+
+function note(html, bad) {
+  $('wifijoin').innerHTML = html ? '<div class="note' + (bad ? ' bad' : '') + '">' + html + '</div>' : '';
+}
+
+async function scan() {
+  $('scanstate').textContent = 'scanning (a few seconds)…';
+  try {
+    const r = await (await fetch('/api/wifi/scan')).json();
+    if (!r.ok) { $('scanstate').textContent = r.message; return; }
+    const best = new Map();  // strongest first: one row per name
+    for (const n of r.networks) if (n.ssid && !best.has(n.ssid)) best.set(n.ssid, n);
+    const saved = (lastWifi && lastWifi.saved) || [];
+    const box = $('scanlist');
+    box.textContent = '';
+    for (const n of best.values()) {
+      const b = document.createElement('button');
+      b.textContent = n.ssid + ' · ' + n.rssi + ' dBm' + (n.auth === 'open' ? ' · open' : '') +
+        (saved.includes(n.ssid) ? ' · saved' : '');
+      b.onclick = () => { $('ssid').value = n.ssid; $('pass').value = ''; $('pass').focus(); };
+      box.append(b);
+    }
+    $('scanstate').textContent = best.size + ' networks (2.4 GHz only; for a hidden one, type its name)';
+  } catch (e) {
+    $('scanstate').textContent = 'no answer: try again';
+  }
+}
+
 async function wifiSave(e) {
   e.preventDefault();
-  const j = await post('/api/wifi', new URLSearchParams(new FormData(e.target)));
-  if (j.ok) { e.target.reset(); alert(j.message); }
+  const form = new FormData(e.target);
+  const j = await post('/api/wifi', new URLSearchParams(form));
+  if (!j.ok) return false;
+  $('pass').value = '';
+  note(esc(j.message));
+  if (j.message.startsWith('saved; joining')) joining = {ssid: form.get('ssid'), since: Date.now()};
   return false;
+}
+
+async function openAp() {
+  const j = await post('/api/wifi/ap');
+  if (j.ok) note(esc(j.message));
+}
+
+// The Wi-Fi part of a status: where the module is, and how far a join from this page got.
+function showWifi(w) {
+  lastWifi = w;
+  const link = (h, label) => '<a href="' + h + '">' + esc(label || h) + '</a>';
+  let line = w.connected ? 'on <b>' + esc(w.ssid) + '</b> as ' + esc(w.ip) + ' (' + w.rssi + ' dBm' +
+      (w.bssid ? ', channel ' + w.ch + ', access point ' + esc(w.bssid) : '') + ')'
+    : ((w.saved || []).length ? 'not on a network yet (trying ' + esc(w.ssid) + ')' : 'no network saved');
+  if (w.ap) line += ' · access point <b>' + esc(w.apSsid) + '</b> on';
+  if (w.connected && onAp) line += '<br>On ' + esc(w.ssid) + ' this page is ' + link('http://' + w.hostname + '.local/') +
+    ' or ' + link('http://' + w.ip + '/');
+  $('wifi').innerHTML = line;
+  $('aprow').hidden = w.ap;
+  if (!$('host').value && document.activeElement !== $('host')) $('host').value = w.hostname;
+
+  if (joining && w.connected && w.ssid === joining.ssid) {
+    joining = null;
+    note('Joined <b>' + esc(w.ssid) + '</b>. On that network this page is ' +
+      link('http://' + w.hostname + '.local/') + ' or ' + link('http://' + w.ip + '/') + '.' +
+      (onAp ? ' Switch this device back to ' + esc(w.ssid) + ' to open it; the access point closes 2 min after the last device leaves it.' : ''));
+  } else if (joining && w.lastFail && w.lastFail.startsWith(joining.ssid + ':')) {
+    note(esc(w.lastFail) + '. It tries again every 30 s; to change the password, Save again.', true);
+  } else if (joining) {
+    note('joining ' + esc(joining.ssid) + '… ' + Math.round((Date.now() - joining.since) / 1000) + ' s');
+  }
+}
+
+function lostWhileJoining() {
+  if (joining && onAp) {
+    note('waiting for the module: when it moves to ' + esc(joining.ssid) + "'s channel this device may drop off " +
+      esc((lastWifi && lastWifi.apSsid) || 'the access point') + ' for a few seconds and join it again by itself…');
+  }
 }
 
 async function wifiForget(name) {
@@ -203,7 +292,8 @@ function slotRow(s) {
 async function poll() {
   try {
     const s = await (await fetch('/api/status')).json();
-    $('sub').textContent = 'v' + s.link.version + ' · up ' + s.link.uptimeS + ' s · ' + s.wifi.hostname + '.local';
+    $('name').textContent = document.title = s.wifi.hostname;
+    $('sub').textContent = 'TeensyLink v' + s.link.version + ' · up ' + s.link.uptimeS + ' s · ' + s.wifi.hostname + '.local';
     $('teensy').textContent = s.teensy.state + (s.teensy.pid !== '0000' ? ' (PID ' + s.teensy.pid + ')' : '');
     $('bridge').textContent = 'port ' + s.bridge.port + ' · ' + (s.bridge.client || 'no client') + ' · in ' +
       s.bridge.toTeensy + ' B, out ' + s.bridge.fromTeensy + ' B, dropped ' + s.bridge.dropped + ' B';
@@ -215,12 +305,11 @@ async function poll() {
     $('upd').innerHTML = (u.busy ? '<b>' + u.job + ' · ' + u.phase + '</b> ' :
       '<span class="' + (u.ok ? 'ok' : 'bad') + '">' + (u.message ? 'last ' + u.job + ':' : '') + '</span> ') +
       esc(u.message) + (u.elapsedMs ? ' <span class="dim">' + (u.elapsedMs / 1000).toFixed(1) + ' s</span>' : '');
-    $('wifi').textContent = (s.wifi.connected ? 'on ' + s.wifi.ssid + ' as ' + s.wifi.ip + ' (' + s.wifi.rssi + ' dBm)'
-      : ((s.wifi.saved || []).length ? 'not joined (last tried ' + s.wifi.ssid + ')' : 'no network saved'))
-      + (s.wifi.ap ? ' · access point on' : '');
+    showWifi(s.wifi);
     showSaved(s.wifi);
   } catch (e) {
     $('sub').textContent = 'no answer';
+    lostWhileJoining();
   }
 }
 
@@ -233,6 +322,11 @@ async function pollLog() {
   } catch (e) {}
 }
 
+if (onAp) {
+  $('setup').hidden = false;
+  document.body.insertBefore($('wifisec'), document.querySelector('section'));
+  scan();
+}
 poll(); pollLog();
 setInterval(poll, 1000);
 setInterval(pollLog, 3000);
