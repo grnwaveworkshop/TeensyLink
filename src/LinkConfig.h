@@ -1,5 +1,5 @@
 // LinkConfig - TeensyLink's pins, ports, names and the Teensy's bootloader constants. Use:
-// README.md.
+// docs/USER_MANUAL.md.
 //
 // Your own settings go in src/LinkLocal.h, which git ignores and which is read first when it
 // exists. Any of these three, for example:

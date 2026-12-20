@@ -1,5 +1,5 @@
 // Updater - flashes a stored image into the Teensy through its bootloader, with the checks and
-// the rollback of README.md, "How a flash works": refuse while the firmware says it is busy, enter the
+// the rollback of docs/ARCHITECTURE.md, "How a flash works": refuse while the firmware says it is busy, enter the
 // bootloader (134 baud, then a PROGRAM pulse, then a wait for a hand on the button), write the
 // blocks, boot, wait for the USB serial (and the <KP> reply), and on failure write the previous
 // good image the same way. One job at a time, on its own task.

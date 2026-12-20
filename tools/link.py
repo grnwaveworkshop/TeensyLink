@@ -1,5 +1,6 @@
 """link.py - the PC side of TeensyLink: flash a Teensy 4.x over Wi-Fi, use its USB serial over
-TCP, and reach its SD card through MTP. Python 3.8 or later, standard library only.
+TCP, and reach its SD card through MTP. Python 3.8 or later, standard library only (but `com` on
+Windows needs pyserial).
 
     py tools/link.py status                               the module, the Teensy, the image slots
     py tools/link.py flash firmware.hex                   upload, flash, check; rolls back on failure
@@ -8,6 +9,7 @@ TCP, and reach its SD card through MTP. Python 3.8 or later, standard library on
     py tools/link.py restart | bootloader                 through the bootloader
     py tools/link.py info firmware.hex                    size, CRC, blocks (computed here)
     py tools/link.py term                                 the USB serial as a terminal (Ctrl-] quits)
+    py tools/link.py com [COM21]                          the USB serial as a serial port, for other programs
     py tools/link.py rate --seconds 10                    Teensy -> PC throughput
     py tools/link.py speed [--mb 30] [--psram]            Wi-Fi alone: the module sends, timed here
     py tools/link.py wifi --txpower 13                    limit the transmit power (saved; 0: default)
@@ -23,7 +25,7 @@ TCP, and reach its SD card through MTP. Python 3.8 or later, standard library on
 
 Settings come from the command line, then the environment (TEENSYLINK_HOST), then the nearest
 teensylink.ini (this folder or a parent), then the defaults: teensylink.local, files into the
-current folder. README.md, "Project settings", lists the keys.
+current folder. The guide to every command is docs/LINK_PY.md.
 """
 
 import argparse
@@ -436,6 +438,191 @@ def cmd_term(link, args):
     stop.set()
     s.close()
     print("\nclosed")
+    return 0
+
+
+# ---- the USB serial as a serial port on this computer ----
+
+class PtyPort:
+    """Linux and macOS: a new serial port of our own, a pseudo-terminal. No driver needed."""
+
+    def __init__(self, alias=None):
+        import tty
+        self.master, self.slave = os.openpty()
+        tty.setraw(self.slave)               # bytes as they are: no echo, no line editing
+        os.set_blocking(self.master, False)
+        self.name = os.ttyname(self.slave)   # our own hold on it keeps it alive between programs
+        self.alias = None
+        if alias:
+            if os.path.islink(alias):
+                os.unlink(alias)
+            os.symlink(self.name, alias)
+            self.alias = alias
+        self.where = f"open {alias or self.name} in your program"
+
+    def read(self):
+        """What the program sent; b"" after a short wait with nothing."""
+        import select
+        if not select.select([self.master], [], [], 0.2)[0]:
+            return b""
+        return os.read(self.master, 4096)
+
+    def write(self, data):
+        """Gives data to the program. Returns the bytes taken: fewer when nobody reads."""
+        try:
+            return os.write(self.master, data)
+        except BlockingIOError:
+            return 0
+
+    def close(self):
+        if self.alias and os.path.islink(self.alias):
+            os.unlink(self.alias)
+        os.close(self.master)
+        os.close(self.slave)
+
+
+class PairPort:
+    """Windows: one end of a virtual COM port pair (a driver makes the pair); the program opens the
+    other end."""
+
+    def __init__(self, port):
+        try:
+            import serial
+        except ImportError:
+            raise ValueError("this command needs pyserial on Windows: py -m pip install pyserial") from None
+        self.errors = serial.SerialException
+        self.timeout_error = serial.SerialTimeoutException
+        try:
+            self.ser = serial.serial_for_url(port, baudrate=115200, timeout=0.2, write_timeout=0.1)
+        except serial.SerialException as e:
+            raise ValueError(f"cannot open {port}: {e}") from None
+        self.where = f"open the other port of {port}'s pair in your program"
+
+    def read(self):
+        return self.ser.read(self.ser.in_waiting or 1)
+
+    def write(self, data):
+        try:
+            return self.ser.write(data)
+        except self.timeout_error:           # no program has the other end open
+            return 0
+
+    def close(self):
+        self.ser.close()
+
+
+def bridge_client(link):
+    """The address of whoever holds the module's port 2323, "" if nobody, None if it does not say."""
+    try:
+        with urllib.request.urlopen(link.base + "/api/status", timeout=5) as r:
+            return json.loads(r.read())["bridge"]["client"]
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        return None
+
+
+def keepalive(s):
+    """Notices a module that lost power or Wi-Fi: asks after 5 s of silence, gives up ~11 s in."""
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, name):
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+            except OSError:
+                pass
+
+
+def serve_port(link, port, stop, say=print, retry_s=3.0, port_number=BRIDGE_PORT):
+    """Carries bytes between `port` and the module until `stop` is set. A lost link is taken up
+    again by itself, but never from another program: the module serves one client at a time and a
+    new one replaces the old, so two that both reconnect would throw each other out for ever."""
+    current = {"sock": None}
+
+    def to_module():
+        while not stop.is_set():
+            try:
+                data = port.read()
+            except Exception as e:  # noqa: BLE001 - pyserial and the OS raise their own kinds
+                if not stop.is_set():
+                    say(f"the serial port failed: {e}")
+                    stop.set()
+                break
+            s = current["sock"]
+            if data and s is not None:       # with no link, what the program sends is lost
+                try:
+                    s.sendall(data)
+                except OSError:
+                    pass                     # the receiving side sees it too
+
+    sender = threading.Thread(target=to_module, daemon=True)
+    sender.start()
+    first, told = True, None
+    while not stop.is_set():
+        holder = "" if first else bridge_client(link)
+        if holder == "":
+            try:
+                s = socket.create_connection((link.addr, port_number), timeout=5)
+            except OSError as e:
+                if first:
+                    say(f"cannot reach {link.host}:{port_number}: {e}; trying until it answers")
+                holder = None
+        first = False
+        if holder != "":
+            why = f"{holder} uses the Teensy's serial; waiting until it is free" if holder else None
+            if why and why != told:
+                say(why)
+            told = why or told
+            stop.wait(retry_s)
+            continue
+        told = None
+        s.settimeout(0.5)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        keepalive(s)
+        current["sock"] = s
+        say(f"connected to {link.host}")
+        while not stop.is_set():
+            try:
+                data = s.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                data = b""
+            if not data:
+                say("link lost (the module restarted or dropped off Wi-Fi, or another program took it)")
+                break
+            try:
+                port.write(data)             # what nobody reads is dropped, as on a real port
+            except Exception as e:  # noqa: BLE001
+                say(f"the serial port failed: {e}")
+                stop.set()
+        current["sock"] = None
+        s.close()
+        if not stop.is_set():
+            stop.wait(1.0)                   # the module counts the old client out first
+    sender.join(timeout=1.0)
+
+
+def cmd_com(link, args):
+    if os.name == "nt":
+        if not args.port:
+            raise ValueError("give the COM port of a virtual pair: link.py com COM21, then open the pair's "
+                             "other port in your program. Windows has no virtual COM ports without a "
+                             "driver: docs/LINK_PY.md, \"com\", names two")
+        port = PairPort(args.port)
+    else:
+        port = PtyPort(args.port)
+    print(f"{port.where}; Ctrl-C ends the bridge", flush=True)
+    stop = threading.Event()
+    t = threading.Thread(target=serve_port, args=(link, port, stop),
+                         kwargs={"say": lambda m: print(m, flush=True)}, daemon=True)
+    t.start()
+    try:
+        while t.is_alive():
+            t.join(0.3)                      # a plain join would not take Ctrl-C on Windows
+    except KeyboardInterrupt:
+        print("\nclosed")
+    stop.set()
+    t.join(timeout=3)
+    port.close()
     return 0
 
 
@@ -982,6 +1169,12 @@ def build_parser():
     sub.add_parser("reboot-link", help="restart the module").set_defaults(fn=cmd_restart_esp)
 
     sub.add_parser("term", help="the Teensy's USB serial as a terminal").set_defaults(fn=cmd_term)
+
+    sp = sub.add_parser("com", help="the Teensy's USB serial as a serial port on this computer, for other programs")
+    sp.add_argument("port", nargs="?",
+                    help="Windows: one port of a virtual COM pair, e.g. COM21. Linux, macOS: a name for "
+                         "the new port, e.g. /tmp/teensy (default: the system's)")
+    sp.set_defaults(fn=cmd_com)
 
     sp = sub.add_parser("rate", help="measure Teensy -> PC bytes per second over the bridge")
     sp.add_argument("--seconds", type=float, default=10)

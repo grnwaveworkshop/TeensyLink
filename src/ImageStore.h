@@ -1,6 +1,6 @@
 // ImageStore - two slots in the ESP32's flash for Teensy images (partitions teensy0 and
 // teensy1), each with its metadata in NVS. An upload goes to the slot the Teensy is not running,
-// so the slot it runs stays for the rollback (README.md, "How a flash works").
+// so the slot it runs stays for the rollback (docs/ARCHITECTURE.md, "How a flash works").
 
 #ifndef IMAGE_STORE_H
 #define IMAGE_STORE_H

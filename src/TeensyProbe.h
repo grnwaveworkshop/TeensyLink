@@ -1,6 +1,6 @@
 // TeensyProbe - asks the Teensy's firmware a <K...> question over the USB serial and waits for
 // the reply frame: <KT> for its state before a flash, <KP> for its version after one, <KM> for
-// its MTP file mode (README.md, "What the Teensy's firmware can answer").
+// its MTP file mode (docs/USER_MANUAL.md, "What your sketch can answer").
 
 #ifndef TEENSY_PROBE_H
 #define TEENSY_PROBE_H

@@ -10,6 +10,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/):
 
 ---
 
+## [Unreleased]
+
+The firmware is still v0.6.3; these are the PC tool and the documentation.
+
+### Added
+- **`link.py com`: a serial port for programs that can't use the network.** On Linux and macOS it makes
+  one (a pseudo-terminal; nothing to install). On Windows it feeds one end of a virtual COM port pair,
+  which needs a driver and pyserial. It connects again by itself after a Wi-Fi drop or a restart of the
+  module, but never takes the serial from another program that has connected meanwhile. Tested on Linux
+  with a real pseudo-terminal and on Windows with a stand-in port, not yet with a Windows driver.
+- **`tools/test_com.py`**, its test: every byte value both ways, a lost link, another program on the
+  link, and output nobody reads.
+- **Documentation in `docs/`:** a [user manual](docs/USER_MANUAL.md), a guide to every
+  [`link.py`](docs/LINK_PY.md) command, [hardware](docs/HARDWARE.md) (which wire gives which feature, the
+  Program pin, why there is no reset pin, the On/Off pin, power), and the
+  [architecture](docs/ARCHITECTURE.md) (modules, tasks, storage, the HTTP API, tests).
+
+### Changed
+- **README:** now a one-page overview. Its details moved to the documents above.
+
+---
+
 ## [2026-12-19] - v0.6.3
 
 **A download that breaks off goes on from where it stopped.** On a network that drops the module

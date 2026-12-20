@@ -1,7 +1,7 @@
 // UsbLink - the ESP32-S3's USB host on the Teensy's USB port: finds the Teensy as its USB serial
 // (CDC-ACM, any PJRC product id but the bootloader's) or as its bootloader (HalfKay, PID
 // 0x0478), reads the serial all the time, writes to it, sends the 134-baud reboot request and
-// the bootloader's block writes (README.md, "How a flash works").
+// the bootloader's block writes (docs/ARCHITECTURE.md, "How a flash works").
 
 #ifndef USB_LINK_H
 #define USB_LINK_H

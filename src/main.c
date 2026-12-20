@@ -1,6 +1,6 @@
 // TeensyLink - an ESP32-S3 on a Teensy 4.x's USB port: the Teensy's USB serial over Wi-Fi (TCP
 // port 2323), its firmware updates through PJRC's bootloader with a rollback to the previous
-// image, and its SD card over MTP. Use and design: README.md.
+// image, and its SD card over MTP. Use: docs/USER_MANUAL.md; design: docs/ARCHITECTURE.md.
 
 #include "Bridge.h"
 #include "CaptiveDns.h"
